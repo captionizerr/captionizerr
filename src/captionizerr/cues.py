@@ -83,7 +83,28 @@ def load(path: str | Path) -> SubtitleDoc:
         verbatim = fmt == "ass" and bool(_ASS_DRAWING.search(ev.text) or _ASS_KARAOKE.search(ev.text))
         cues.append(Cue(index=i + 1, start_ms=ev.start, end_ms=ev.end, text=text,
                         lead_tags=lead, style=ev.style, event=ev, verbatim=verbatim))
+    if fmt == "srt":
+        cues = merge_stacked(cues)
     return SubtitleDoc(path=path, fmt=fmt, cues=cues, ssa=ssa)
+
+
+def merge_stacked(cues: list[Cue]) -> list[Cue]:
+    """Some SRT tracks store each line of a two-line subtitle as its own cue with
+    identical timing. Players stack such cues (often in reverse order) and the model
+    would get half-sentences, so consecutive cues with the same start, end and
+    position tag become one multi-line cue. SRT only: in ASS, same-timed events are
+    usually signs placed separately. Indexes are renumbered."""
+    out: list[Cue] = []
+    for c in cues:
+        prev = out[-1] if out else None
+        if (prev is not None and c.start_ms == prev.start_ms and c.end_ms == prev.end_ms
+                and c.lead_tags == prev.lead_tags and c.text and prev.text):
+            prev.text = f"{prev.text}\n{c.text}"
+            continue
+        out.append(c)
+    for i, c in enumerate(out):
+        c.index = i + 1
+    return out
 
 
 def _ts(ms: int) -> str:

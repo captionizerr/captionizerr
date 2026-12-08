@@ -313,3 +313,41 @@ def test_editor_flags_match_the_validator():
             Row(3, 0, 1400, "TEST SUBJECT: AI COLEMAN", "ПОДОПЫТНЫЙ: АЙ КОУЛМАН")]
     f = flags_for(rows, p)
     assert f[1] == [] and f[2] == ["47 chars"] and f[3] == []
+
+
+STACKED = """1
+00:00:01,000 --> 00:00:03,000
+<i>The 2:15 for Northwind</i>
+
+2
+00:00:01,000 --> 00:00:03,000
+<i>is now boarding.</i>
+
+3
+00:00:04,000 --> 00:00:06,000
+[MAN AND WOMAN
+
+4
+00:00:04,000 --> 00:00:06,000
+LAUGHING]
+
+5
+00:00:07,000 --> 00:00:09,000
+Hello.
+
+6
+00:00:07,000 --> 00:00:09,000
+{\\an8}SIGN AT THE TOP
+"""
+
+
+def test_load_merges_stacked_srt_cues(tmp_path):
+    p = tmp_path / "film.en.srt"
+    p.write_text(STACKED, encoding="utf-8")
+    doc = cuesmod.load(p)
+    assert [c.index for c in doc.cues] == [1, 2, 3, 4]
+    assert doc.cues[0].text == "<i>The 2:15 for Northwind</i>\n<i>is now boarding.</i>"
+    assert doc.cues[1].is_tag_only                     # a split sound tag is whole again
+    assert doc.cues[3].lead_tags == "{\\an8}"          # different position: kept apart
+    out = cuesmod.render(doc, {1: "<i>Автобус в 14:15</i>\n<i>до Нортвинда.</i>", 3: "Привет.", 4: "НАДПИСЬ"})
+    assert out.count("00:00:01,000 --> 00:00:03,000") == 1
