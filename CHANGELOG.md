@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.3.9 — 2026-12-08
+
+- **Stacked subtitle lines are joined before translating:** some SRT tracks store each line of a two-line subtitle as a separate cue with exactly the same timing (seen on a web release where 61 % of the cues were such fragments). The model then got half-sentences and had to translate them in the source's word order, and players stacked the cues on screen, often with the lines in reverse order. Cues with the same start, end and position are now merged into one two-line cue when an SRT is loaded, so the model sees whole sentences and the output has one cue per subtitle (on that film: 1,449 cues instead of 2,079, half as many lines flagged). ASS files are unchanged: there, events with the same timing are usually separate signs. Sound descriptions split across two cues are whole again and are dropped before translation, as single ones always were.
+- **Upgrade note:** translations made earlier from such a source keep their fragments. Re-translate them to get the merged version (job page → **Re-translate**; the old file stays in the editor's history). To find them, look for a source subtitle whose cues often share identical timestamps.
+
 ## 0.3.8 — 2026-11-18
 
 - **Re-imports never pay twice:** CaptionizeRR now keeps its own copy of every translation it writes or you save in the editor (`config/kept/`, outside the library). When Sonarr or Radarr deletes our subtitle together with the old file (an upgrade, or an upgrade loop re-importing the same release) and the same video comes back, the kept copy is lined up with it like any previous release: matching lines are reused, only changed ones are translated. For an identical re-import that's $0. Copies follow renames; translations made before 0.3.8 get a copy at the first start.
