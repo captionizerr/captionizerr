@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+## 0.3.10 — 2026-12-12
+
 - **No more half lines in very long films:** when the model's answer hit its output limit, the line being written at that moment was kept cut off. It is now thrown away and requested again with the rest.
 - **Very long films are translated in parts:** with Claude, more than 1,600 cues are split evenly into separate requests, so the answer stays clear of the output limit. Normal films and episodes still go in one request.
 - **Three-line subtitles become two before translating** (common in closed captions), and a three-line answer that fits on two lines is rewrapped locally. Before, every such line needed a paid fix.
 - **Out of AI credit = paused, not failed:** when the AI account is empty, jobs are paused, tried again every hour, and one notification is sent per day. *Resume paused jobs* retries at once.
 - The log shows how many output tokens were thinking, when the provider reports it.
+- **Upgrade note:** nothing to set. If an earlier job's log says *output truncated*, check the last line before the cut in the editor (it is the cue just before the re-requested ones), or re-translate.
 
 ## 0.3.9 — 2026-12-08
 
