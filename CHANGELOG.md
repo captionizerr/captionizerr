@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **No more half lines in very long films:** when the model's answer hit its output limit, the line being written at that moment was kept cut off. It is now thrown away and requested again with the rest.
+- **Very long films are translated in parts:** with Claude, more than 1,600 cues are split evenly into separate requests, so the answer stays clear of the output limit. Normal films and episodes still go in one request.
+- **Three-line subtitles become two before translating** (common in closed captions), and a three-line answer that fits on two lines is rewrapped locally. Before, every such line needed a paid fix.
+- **Out of AI credit = paused, not failed:** when the AI account is empty, jobs are paused, tried again every hour, and one notification is sent per day. *Resume paused jobs* retries at once.
+- The log shows how many output tokens were thinking, when the provider reports it.
+
 ## 0.3.9 — 2026-12-08
 
 - **Stacked subtitle lines are joined before translating:** some SRT tracks store each line of a two-line subtitle as a separate cue with exactly the same timing (seen on a web release where 61 % of the cues were such fragments). The model then got half-sentences and had to translate them in the source's word order, and players stacked the cues on screen, often with the lines in reverse order. Cues with the same start, end and position are now merged into one two-line cue when an SRT is loaded, so the model sees whole sentences and the output has one cue per subtitle (on that film: 1,449 cues instead of 2,079, half as many lines flagged). ASS files are unchanged: there, events with the same timing are usually separate signs. Sound descriptions split across two cues are whole again and are dropped before translation, as single ones always were.

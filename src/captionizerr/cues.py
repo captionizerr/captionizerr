@@ -52,6 +52,42 @@ def sentence_case(text: str) -> str:
     return re.sub(r"\bi\b", "I", s)
 
 
+_DASH = re.compile(r"^(?:<i>)?\s*[-–—]")
+
+
+def two_lines(text: str, limit: int = 42) -> str:
+    """Rewrap a cue of three or more lines into two. Two dashed speakers keep a line each.
+    Otherwise it breaks where the text already did (preferably after a sentence), and between
+    words if such a line would be longer than `limit`. Unchanged when there is no good way
+    (three speakers)."""
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    if text.count("\n") < 2 or len(lines) < 2:
+        return text
+
+    def join(parts: list[str]) -> str:
+        return re.sub(r"</i>(\s*)<i>", r"\1", " ".join(parts))
+
+    def longest(pair: tuple[str, str]) -> int:
+        return max(len(re.sub(r"<[^>]+>", "", x)) for x in pair)
+
+    dashes = [i for i, l in enumerate(lines) if _DASH.match(l)]
+    if dashes:
+        starts = sorted({0, *dashes})
+        if len(starts) > 2:
+            return text
+        if len(starts) == 2:
+            return join(lines[:starts[1]]) + "\n" + join(lines[starts[1]:])
+    pairs = [(join(lines[:i]), join(lines[i:])) for i in range(1, len(lines))]
+    fits = [p for p in pairs if longest(p) <= limit]
+    if fits:
+        best = min(fits, key=lambda p: (not re.search(r"[.!?…](?:</i>)?$", p[0]), longest(p)))
+    else:
+        words = join(lines).split(" ")
+        best = min(((" ".join(words[:i]), " ".join(words[i:])) for i in range(1, len(words))), key=longest,
+                   default=pairs[0])
+    return "\n".join(best)
+
+
 @dataclass
 class SubtitleDoc:
     path: Path

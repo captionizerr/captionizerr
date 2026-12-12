@@ -7,18 +7,20 @@
 """
 from __future__ import annotations
 
+import dataclasses
+import math
 import re
 import time
 from dataclasses import dataclass, field
 
 import copy
 
-from .cues import Cue, SubtitleDoc, is_mostly_caps, sentence_case
+from .cues import Cue, SubtitleDoc, is_mostly_caps, sentence_case, two_lines
 from .pricing import Usage, cost
 from .profile import Profile
 from .prompt import context_block, episode_block, fix_block, system_prompt
 from .providers import Provider
-from .validate import Issue, casing_metrics, check
+from .validate import LINE_TOLERANCE, Issue, casing_metrics, check, plain
 
 _LINE = re.compile(r"^\s*(?:FLAGGED\s+)?(\d+)\s*\|(.*)$")
 
@@ -39,6 +41,13 @@ def parse_response(text: str, valid: set[int]) -> dict[int, str]:
             body = dm.group(1).strip()
         out[n] = body.replace(" / ", "\n")
     return out
+
+
+def complete_lines(res) -> str:
+    """The answer without a line cut in half by the output limit; that cue then counts as missing."""
+    if not getattr(res, "truncated", False):
+        return res.text
+    return res.text[:res.text.rfind("\n") + 1]
 
 
 @dataclass
@@ -84,7 +93,9 @@ def cues_to_send(doc: SubtitleDoc) -> list[Cue]:
         send = [copy.copy(c) for c in send]
         for c in send:
             c.text = sentence_case(c.text)
-    return send
+    # three-line cues (common in closed captions) come back as three lines and then all need a
+    # paid fix, so the model gets them as two
+    return [dataclasses.replace(c, text=two_lines(c.text)) if c.text.count("\n") > 1 else c for c in send]
 
 
 def first_request(doc: SubtitleDoc, profile: Profile, series_context: str | None, title: str | None):
@@ -101,18 +112,30 @@ def translate(doc: SubtitleDoc, profile: Profile, provider: Provider,
     and reused lines are never rewritten by fix rounds (they may carry the viewer's edits)."""
     send = cues_to_send(doc)
     valid = {c.index for c in send}
-    by_index = {c.index: c for c in doc.cues}
+    by_index = {c.index: c for c in doc.cues} | {c.index: c for c in send}
     system = system_prompt(profile)
     context = context_block(series_context)
     steps: list[Step] = []
+
+    def tidy(lines: dict[int, str]) -> dict[int, str]:
+        """A reply of three or more lines is rewrapped here if two lines can hold it: no paid fix needed."""
+        if profile.max_lines != 2:
+            return lines
+        limit = profile.max_line + LINE_TOLERANCE
+        out = {}
+        for n, t in lines.items():
+            w = two_lines(t, profile.max_line)
+            out[n] = w if max(len(plain(l)) for l in w.split("\n")) <= limit else t
+        return out
 
     def call(name: str, work: str, allowed: set[int] | None = None) -> dict[int, str]:
         t0 = time.monotonic()
         res = provider.complete(system, context, work)
         steps.append(Step(name, res.model, res.usage, time.monotonic() - t0, res.notes))
         log(f"  {name}: {res.usage.input_tokens}+{res.usage.cache_read_tokens}cr+{res.usage.cache_write_tokens}cw in, "
-            f"{res.usage.output_tokens} out, {time.monotonic() - t0:.0f}s {' '.join(res.notes)}")
-        return parse_response(res.text, allowed or valid)
+            f"{res.usage.output_tokens} out"
+            f"{f' ({res.thinking_tokens} thinking)' if res.thinking_tokens else ''}, {time.monotonic() - t0:.0f}s {' '.join(res.notes)}")
+        return tidy(parse_response(complete_lines(res), allowed or valid))
 
     chunk = getattr(provider, "max_cues", None)
 
@@ -122,20 +145,21 @@ def translate(doc: SubtitleDoc, profile: Profile, provider: Provider,
         if not chunk or len(cues) <= chunk:
             return call(name, head + episode_block(cues, title if not head else None))
         out: dict[int, str] = {}
-        for k in range(0, len(cues), chunk):
-            part = cues[k:k + chunk]
+        size = math.ceil(len(cues) / math.ceil(len(cues) / chunk))       # even parts, no tiny last one
+        for k in range(0, len(cues), size):
+            part = cues[k:k + size]
             prev = [c for c in cues[max(0, k - 8):k]]
             ctx = ""
             if prev:
                 lines = [f"#{c.index} {c.text.replace(chr(10), ' / ')} → {(out.get(c.index) or (done or {}).get(c.index) or '').replace(chr(10), ' / ')}"
                          for c in prev]
                 ctx = "PREVIOUS CUES (already translated; context only, do not output them):\n" + "\n".join(lines) + "\n\n"
-            out.update(call(f"{name}{k // chunk + 1}", head + ctx + episode_block(part, title if k == 0 else None),
+            out.update(call(f"{name}{k // size + 1}", head + ctx + episode_block(part, title if k == 0 else None),
                             {c.index for c in part}))
         return out
 
     log(f"translating {len(send)} cues ({len(doc.cues) - len(send)} sound-only cues dropped locally)"
-        + (f" in chunks of {chunk}" if chunk and len(send) > chunk else ""))
+        + (f" in parts of up to {chunk}" if chunk and len(send) > chunk else ""))
     protected: set[int] = set()
     if prefilled is not None:
         tr: dict[int, str | None] = {n: t for n, t in prefilled.items() if n in valid}
@@ -143,7 +167,7 @@ def translate(doc: SubtitleDoc, profile: Profile, provider: Provider,
         log(f"  reusing {len(tr)} lines from the previous release")
     elif first is not None:
         steps.append(Step("translate (batch)", first.model, first.usage, 0.0, first.notes, batch=True))
-        tr: dict[int, str | None] = dict(parse_response(first.text, valid))
+        tr: dict[int, str | None] = tidy(parse_response(complete_lines(first), valid))
     else:
         tr = dict(translate_cues(send, "translate"))
 

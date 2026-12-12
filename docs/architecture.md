@@ -156,7 +156,7 @@ stateDiagram-v2
     running --> waiting_source: asked Bazarr / source cut short / video busy
     waiting_source --> queued: subtitle arrived / 30 min later / 3 h passed
     running --> paused_budget
-    paused_budget --> queued: cap raised / new month
+    paused_budget --> queued: cap raised / new month / AI credit topped up
     queued --> batched: backlog (Batch API)
     batched --> running: results ready
     needs_review --> queued: Retry

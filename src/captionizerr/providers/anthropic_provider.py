@@ -11,15 +11,21 @@ from __future__ import annotations
 import anthropic
 
 from ..pricing import Usage
-from .base import ProviderError, ProviderResult, RefusalError
+from .base import ProviderError, ProviderResult, RefusalError, api_error
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+
+
+def _thinking(usage) -> int:
+    return getattr(getattr(usage, "output_tokens_details", None), "thinking_tokens", 0) or 0
 
 
 class AnthropicProvider:
     name = "anthropic"
     supports_batch = True
-    max_cues = None          # whole episode in one request
+    # Whole episodes and normal films go in one request. Longer ones are split evenly, so a
+    # talkative reply (thinking counts as output) doesn't run into max_tokens.
+    max_cues = 1600
 
     def __init__(self, model: str = "claude-opus-5-5", effort: str = "low",
                  max_tokens: int = 64000, client: anthropic.Anthropic | None = None,
@@ -66,7 +72,7 @@ class AnthropicProvider:
             with self.client.beta.messages.stream(**kwargs) as stream:
                 msg = stream.get_final_message()
         except anthropic.APIStatusError as e:
-            raise ProviderError(f"{e.status_code}: {e.message}") from e
+            raise api_error(e.status_code, e.message) from e
         except anthropic.APIConnectionError as e:
             raise ProviderError(f"connection error: {e}") from e
 
@@ -87,7 +93,8 @@ class AnthropicProvider:
             notes.append("hit max_tokens: output truncated")
         text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
         return ProviderResult(text=text, usage=usage, model=msg.model, stop_reason=msg.stop_reason,
-                              request_id=getattr(msg, "_request_id", None), notes=notes)
+                              request_id=getattr(msg, "_request_id", None), notes=notes,
+                              thinking_tokens=_thinking(u))
 
     # ------------------------------------------------------------ Message Batches (backlog, -50%)
     def batch_params(self, system: str, context: str, work: str) -> dict:
@@ -103,7 +110,7 @@ class AnthropicProvider:
             b = self.client.messages.batches.create(
                 requests=[{"custom_id": cid, "params": params} for cid, params in items])
         except anthropic.APIStatusError as e:
-            raise ProviderError(f"{e.status_code}: {e.message}") from e
+            raise api_error(e.status_code, e.message) from e
         return b.id
 
     def batch_status(self, batch_id: str) -> str:
@@ -127,5 +134,5 @@ class AnthropicProvider:
                           getattr(u, "cache_creation_input_tokens", 0) or 0, getattr(u, "cache_read_input_tokens", 0) or 0)
             notes = ["hit max_tokens: output truncated"] if msg.stop_reason == "max_tokens" else []
             text = "".join(b.text for b in msg.content if getattr(b, "type", None) == "text")
-            out[r.custom_id] = ProviderResult(text, usage, msg.model, msg.stop_reason, None, notes)
+            out[r.custom_id] = ProviderResult(text, usage, msg.model, msg.stop_reason, None, notes, _thinking(u))
         return out

@@ -13,7 +13,7 @@ import re
 import httpx
 
 from ..pricing import Usage
-from .base import ProviderError, ProviderResult, RefusalError
+from .base import ProviderError, ProviderResult, RefusalError, api_error
 
 
 class OpenAICompatProvider:
@@ -71,7 +71,7 @@ class OpenAICompatProvider:
             else:
                 break
         if r.status_code >= 400:
-            raise ProviderError(f"{r.status_code}: {_error_message(r)[:300]}")
+            raise api_error(r.status_code, _error_message(r)[:300])
         data = r.json()
         try:
             choice = data["choices"][0]
@@ -87,7 +87,8 @@ class OpenAICompatProvider:
         notes = ["hit max_tokens: output truncated"] if choice.get("finish_reason") == "length" else []
         if getattr(self, "notes_effort", ""):
             notes.append(self.notes_effort)
-        return ProviderResult(text, usage, data.get("model") or self.model, choice.get("finish_reason"), data.get("id"), notes)
+        return ProviderResult(text, usage, data.get("model") or self.model, choice.get("finish_reason"), data.get("id"), notes,
+                              (u.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0)
 
 
 def _error_message(r: httpx.Response) -> str:

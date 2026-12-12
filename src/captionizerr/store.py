@@ -308,6 +308,11 @@ class Store:
     def resume_paused(self) -> int:
         return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='paused_budget'", (time.time(),)).rowcount
 
+    def resume_prefixed(self, prefix: str, older_than: float) -> int:
+        """Requeue paused jobs whose detail starts with `prefix` and that have rested `older_than` seconds."""
+        return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='paused_budget' AND substr(detail,1,?)=? "
+                       "AND updated<?", (time.time(), len(prefix), prefix, time.time() - older_than)).rowcount
+
     def spent(self, month: str | None = None) -> float:
         r = self._q("SELECT COALESCE(SUM(cost_usd),0) FROM jobs WHERE month=?", (month or month_now(),)).fetchone()
         return float(r[0])

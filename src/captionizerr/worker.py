@@ -32,6 +32,7 @@ from .pipeline import cues_to_send, first_request, translate
 from .pricing import cost as price_of
 from .pricing import price
 from .profile import Profile
+from .providers.base import CreditError
 from .prompt import context_block, episode_block, system_prompt
 from .store import Job, Store, month_now
 from .writer import WriteRefused, replace_own, target_path, write_next_to
@@ -43,6 +44,8 @@ TICK_WAITING = 300           # between checks for a Bazarr download
 CUT_PREFIX = "Source cut short:"
 BUSY_PREFIX = "Video busy:"
 BUSY_RETRY_S = 1800          # a file that can't be read right now is tried again every 30 minutes...
+CREDIT_PREFIX = "AI credit used up:"
+CREDIT_RETRY_S = 3600        # jobs paused for lack of AI credit are tried again every hour
 BUSY_GIVE_UP_S = 24 * 3600   # ...for a day
 
 
@@ -119,6 +122,8 @@ class Worker:
             self.current = job
             try:
                 self.process(job)
+            except CreditError as e:
+                self.pause_for_credit(job, e)
             except Exception as e:                  # never let one job kill the worker
                 log.exception("job %s crashed", job.id)
                 self.store.finish(job.id, "failed", f"{type(e).__name__}: {e}")
@@ -128,7 +133,8 @@ class Worker:
     def ticks(self, force: bool = False):
         now = time.time()
         for name, fn, every in (("batch_submit", self.submit_batch, 0), ("batch_poll", self.poll_batches, TICK_BATCH_POLL),
-                                ("waiting", self.check_waiting, TICK_WAITING), ("maintenance", self.maybe_maintain, 0)):
+                                ("waiting", self.check_waiting, TICK_WAITING),
+                                ("credit", self.retry_credit, TICK_WAITING), ("maintenance", self.maybe_maintain, 0)):
             if not force and every and now - self._last.get(name, 0) < every:
                 continue
             self._last[name] = now
@@ -296,6 +302,21 @@ class Worker:
                  f"raised or the month resets. Paused: {job.title}.", priority=4, tags=["warning"],
                  click=s.public_url or None)
         return True
+
+    def pause_for_credit(self, job: Job, e: Exception):
+        """The AI account is empty: keep the job and try again later, instead of failing it."""
+        log.warning("job %s paused: %s", job.id, e)
+        self.store.set_state(job.id, "paused_budget",
+                             f"{CREDIT_PREFIX} the AI provider refused the request. Top up the account; "
+                             f"it is tried again every hour, or press Resume. ({str(e)[:300]})")
+        if self.store.alert_once("credit", time.strftime("%Y-%m-%d")):
+            ntfy(self.s.ntfy_url, self.s.ntfy_topic, "Captionizerr: AI credit used up",
+                 f"Top up the AI provider's account. Paused: {job.title}. Paused jobs are tried again every hour.",
+                 priority=4, tags=["warning"], click=self.s.public_url or None)
+
+    def retry_credit(self):
+        if self.store.resume_prefixed(CREDIT_PREFIX, CREDIT_RETRY_S):
+            self.wake()
 
     # ------------------------------------------------------------ live job
     def process(self, job: Job):
@@ -501,6 +522,10 @@ class Worker:
             return
         try:
             bid = provider.submit_batch(items)
+        except CreditError as e:
+            for job, _, _ in sent:
+                self.pause_for_credit(job, e)
+            return
         except Exception as e:
             for job, _, _ in sent:
                 self.store.finish(job.id, "failed", f"batch submit failed: {e}")
