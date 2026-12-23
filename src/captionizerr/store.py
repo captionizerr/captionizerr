@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
@@ -9,6 +10,8 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+log = logging.getLogger("captionizerr.jobs")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -52,6 +55,10 @@ ACTIVE = ("queued", "running", "paused_budget", "batched", "waiting_source")
 MIGRATIONS = {"mode": "TEXT DEFAULT 'live'", "batch_id": "TEXT DEFAULT ''", "wait_since": "REAL DEFAULT 0",
               "est_usd": "REAL DEFAULT 0", "model": "TEXT DEFAULT ''", "redo": "INTEGER DEFAULT 0",
               "source_pin": "TEXT DEFAULT ''"}
+
+
+# job outcomes that someone may want to act on
+LOG_WARN = ("failed", "needs_review", "no_source", "paused_budget")
 
 
 def month_now() -> str:
@@ -99,7 +106,10 @@ class Store:
     def requeue_interrupted(self) -> int:
         """A crash or restart mid-job leaves it 'running': requeue it. Only the service calls this,
         at its own start; a CLI or script opening the same database must not touch a live job."""
-        return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='running'", (time.time(),)).rowcount
+        n = self._q("UPDATE jobs SET state='queued', updated=? WHERE state='running'", (time.time(),)).rowcount
+        if n:
+            log.warning("%d interrupted job(s) queued again after a restart", n)
+        return n
 
     EXISTS = "translation already exists"
 
@@ -133,6 +143,18 @@ class Store:
         with self._lock:
             return self.db.execute(sql, args)
 
+    def _log(self, job_id: int, state: str, detail: str = "", cost_usd: float = 0.0):
+        """One line per job event, so a container log or log server shows what happened to a job."""
+        j = self.get(job_id)
+        if not j:
+            return
+        line = f"job {job_id} {state}: {j.title} [{j.lang}, {j.source}]"
+        if cost_usd:
+            line += f" ${cost_usd:.3f}"
+        if detail:
+            line += " - " + " ".join(detail.split())[:500]
+        log.log(logging.WARNING if state in LOG_WARN else logging.INFO, "%s", line)
+
     def enqueue(self, source: str, title: str, video_path: str, lang: str, series_key: str | None,
                 mode: str = "live", redo: bool = False) -> Job | None:
         """Add a job unless the same video+language is already active. Returns the new job or None."""
@@ -144,6 +166,7 @@ class Store:
         cur = self._q("INSERT INTO jobs (created, updated, source, title, series_key, video_path, lang, state, mode, redo) "
                       "VALUES (?,?,?,?,?,?,?, 'queued', ?, ?)", (now, now, source, title, series_key, video_path, lang,
                                                                 "batch" if mode == "batch" else "live", int(redo)))
+        self._log(cur.lastrowid, "queued", "batch" if mode == "batch" else "")
         return self.get(cur.lastrowid)
 
     def get(self, job_id: int) -> Job | None:
@@ -168,6 +191,7 @@ class Store:
                 "model=CASE WHEN ?<>'' THEN ? ELSE model END WHERE id=?",
                 (state, detail[:2000], output_path, cost_usd, json.dumps(usage or {}), month_now(), time.time(),
                  model, model, job_id))
+        self._log(job_id, state, detail, cost_usd)
 
     def record(self, source: str, title: str, video_path: str, lang: str, series_key: str | None,
                detail: str, cost_usd: float, usage: dict | None = None, model: str = "") -> int:
@@ -210,6 +234,7 @@ class Store:
     def set_waiting(self, job_id: int, detail: str):
         self._q("UPDATE jobs SET state='waiting_source', detail=?, wait_since=CASE WHEN wait_since>0 THEN wait_since "
                 "ELSE ? END, updated=? WHERE id=?", (detail[:2000], time.time(), time.time(), job_id))
+        self._log(job_id, "waiting_source", detail)
 
     def waiting(self) -> list[Job]:
         return [Job(**dict(r)) for r in self._q("SELECT * FROM jobs WHERE state='waiting_source' ORDER BY id").fetchall()]
@@ -304,6 +329,7 @@ class Store:
 
     def set_state(self, job_id: int, state: str, detail: str = ""):
         self._q("UPDATE jobs SET state=?, detail=?, updated=? WHERE id=?", (state, detail[:2000], time.time(), job_id))
+        self._log(job_id, state, detail)
 
     def resume_paused(self) -> int:
         return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='paused_budget'", (time.time(),)).rowcount

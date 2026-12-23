@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **The container log shows what happened to every job:** queued, running, waiting for a source, done (with cost), skipped, failed, needs review and paused, one line each with the title and the reason. Problems are logged as warnings, so a log server can filter on them. Before, most outcomes were only visible in the web UI.
+
 ## 0.3.10 — 2026-12-12
 
 - **No more half lines in very long films:** when the model's answer hit its output limit, the line being written at that moment was kept cut off. It is now thrown away and requested again with the rest.

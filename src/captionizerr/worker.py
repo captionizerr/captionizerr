@@ -305,7 +305,6 @@ class Worker:
 
     def pause_for_credit(self, job: Job, e: Exception):
         """The AI account is empty: keep the job and try again later, instead of failing it."""
-        log.warning("job %s paused: %s", job.id, e)
         self.store.set_state(job.id, "paused_budget",
                              f"{CREDIT_PREFIX} the AI provider refused the request. Top up the account; "
                              f"it is tried again every hour, or press Resume. ({str(e)[:300]})")
