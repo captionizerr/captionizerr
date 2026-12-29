@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.11 — 2026-12-29
 
 - **Cancel a job:** a **Cancel** button on the job page and in the dashboard list, and `POST /api/jobs/{id}/cancel`, for queued, waiting, paused, batched and running jobs. Reading a large video stops at once, no new AI request is started, and no subtitle file is written. A request the AI is already answering is still charged, and its cost is recorded. A cancelled job stays cancelled after a restart; **Retry** runs it again.
   - *Backlog:* the provider's batch is cancelled when no other job needs it (a single request in a batch can't be). Parts that were already finished are charged, and that cost is added to the job when the batch ends.
@@ -10,6 +10,7 @@
 - **Costs are recorded as they are spent:** a job that fails, is cancelled, paused or interrupted halfway now counts against the monthly cap with what it really cost (before: $0), and a retry adds to the job's cost instead of replacing it.
 - `/metrics` has the new state `cancelled` and the storage kind `failed`.
 - **The container log shows what happened to every job:** queued, running, waiting for a source, done (with cost), skipped, failed, needs review and paused, one line each with the title and the reason. Problems are logged as warnings, so a log server can filter on them. Before, most outcomes were only visible in the web UI.
+- **Upgrade note:** nothing to set. The database gets one small new table at the first start. Costs of jobs that failed before this version can't be recovered; they stay at $0.
 
 ## 0.3.10 — 2026-12-12
 
