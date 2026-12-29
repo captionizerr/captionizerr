@@ -117,6 +117,15 @@ class AnthropicProvider:
         """'in_progress' | 'canceling' | 'ended'."""
         return self.client.messages.batches.retrieve(batch_id).processing_status
 
+    def cancel_batch(self, batch_id: str) -> None:
+        """Stops the whole batch (single requests can't be cancelled); finished ones are still charged."""
+        try:
+            self.client.messages.batches.cancel(batch_id)
+        except anthropic.APIStatusError as e:
+            raise api_error(e.status_code, e.message) from e
+        except anthropic.APIConnectionError as e:
+            raise ProviderError(f"connection error: {e}") from e
+
     def batch_results(self, batch_id: str) -> dict[str, "ProviderResult | Exception"]:
         out: dict = {}
         for r in self.client.messages.batches.results(batch_id):

@@ -39,6 +39,12 @@ CREATE TABLE IF NOT EXISTS shares (
   at REAL NOT NULL,
   already INTEGER DEFAULT 0      -- OpenSubtitles already had this exact file
 );
+CREATE TABLE IF NOT EXISTS settling (   -- cancelled jobs whose batch may still charge for them
+  batch_id TEXT NOT NULL,
+  job_id INTEGER NOT NULL,
+  est_usd REAL DEFAULT 0,
+  PRIMARY KEY (batch_id, job_id)
+);
 CREATE TABLE IF NOT EXISTS series (
   key TEXT PRIMARY KEY,          -- slug of the title, same as jobs.series_key
   title TEXT NOT NULL,
@@ -49,7 +55,7 @@ CREATE TABLE IF NOT EXISTS series (
 """
 
 STATES = ("queued", "running", "batched", "waiting_source", "done", "needs_review", "failed", "paused_budget",
-          "skipped", "no_source")
+          "skipped", "no_source", "cancelled")
 ACTIVE = ("queued", "running", "paused_budget", "batched", "waiting_source")
 # columns added after M1; created on start if missing
 MIGRATIONS = {"mode": "TEXT DEFAULT 'live'", "batch_id": "TEXT DEFAULT ''", "wait_since": "REAL DEFAULT 0",
@@ -187,11 +193,70 @@ class Store:
 
     def finish(self, job_id: int, state: str, detail: str = "", output_path: str = "",
                cost_usd: float = 0.0, usage: dict | None = None, model: str = ""):
-        self._q("UPDATE jobs SET state=?, detail=?, output_path=?, cost_usd=?, usage=?, month=?, updated=?, "
-                "model=CASE WHEN ?<>'' THEN ? ELSE model END WHERE id=?",
-                (state, detail[:2000], output_path, cost_usd, json.dumps(usage or {}), month_now(), time.time(),
-                 model, model, job_id))
-        self._log(job_id, state, detail, cost_usd)
+        """End a job. `cost_usd` is added to what the job already cost (see add_cost). A job the user
+        cancelled stays cancelled, whatever the worker still reports about it."""
+        self.add_cost(job_id, cost_usd, usage, model)
+        done = self._q("UPDATE jobs SET state=?, detail=?, output_path=?, updated=?, "
+                       "month=CASE WHEN cost_usd>0 AND month<>'' THEN month ELSE ? END WHERE id=? AND state<>'cancelled'",
+                       (state, detail[:2000], output_path, time.time(), month_now(), job_id)).rowcount
+        if done:
+            self._log(job_id, state, detail, self.get(job_id).cost_usd)
+
+    def add_cost(self, job_id: int, cost_usd: float, usage: dict | None = None, model: str = "") -> None:
+        """Money spent on a job, recorded when it is spent: a job that fails, is cancelled or is cut off
+        by a restart afterwards still counts against the cap, and a retry adds to it."""
+        if not (cost_usd or usage or model):
+            return
+        with self._lock:
+            r = self.db.execute("SELECT usage FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not r:
+                return
+            total = json.loads(r["usage"] or "{}")
+            for k, v in (usage or {}).items():
+                total[k] = total.get(k, 0) + v
+            self.db.execute("UPDATE jobs SET cost_usd=cost_usd+?, usage=?, month=CASE WHEN ?>0 THEN ? ELSE month END, "
+                            "model=CASE WHEN ?<>'' THEN ? ELSE model END WHERE id=?",
+                            (cost_usd, json.dumps(total), cost_usd, month_now(), model, model, job_id))
+
+    # ---- cancelling
+    def cancel(self, job_id: int, detail: str = "cancelled") -> Job | None:
+        """Cancel a job that isn't finished. Final at once, so a restart can't bring it back. Returns the
+        job as it was, or None if there was nothing to cancel."""
+        with self._lock:
+            r = self.db.execute(f"SELECT * FROM jobs WHERE id=? AND state IN ({','.join('?' * len(ACTIVE))})",
+                                (job_id, *ACTIVE)).fetchone()
+            if not r:
+                return None
+            self.db.execute("UPDATE jobs SET state='cancelled', detail=?, updated=? WHERE id=?",
+                            (detail[:2000], time.time(), job_id))
+            if r["state"] == "batched":
+                self.db.execute("INSERT OR REPLACE INTO settling (batch_id, job_id, est_usd) VALUES (?,?,?)",
+                                (r["batch_id"], job_id, r["est_usd"]))
+        return Job(**dict(r))
+
+    def cancelled_detail(self, job_id: int, detail: str) -> None:
+        if self._q("UPDATE jobs SET detail=?, updated=? WHERE id=? AND state='cancelled'",
+                   (detail[:2000], time.time(), job_id)).rowcount:
+            self._log(job_id, "cancelled", detail, self.get(job_id).cost_usd)
+
+    def settling(self) -> dict[str, list[int]]:
+        """batch id -> cancelled jobs in it whose charge isn't known yet."""
+        out: dict[str, list[int]] = {}
+        for r in self._q("SELECT batch_id, job_id FROM settling ORDER BY job_id").fetchall():
+            out.setdefault(r["batch_id"], []).append(r["job_id"])
+        return out
+
+    def settle_later(self, batch_id: str, job_id: int, est_usd: float) -> None:
+        self._q("INSERT OR REPLACE INTO settling (batch_id, job_id, est_usd) VALUES (?,?,?)", (batch_id, job_id, est_usd))
+
+    def settled(self, batch_id: str, job_id: int) -> bool:
+        return self._q("DELETE FROM settling WHERE batch_id=? AND job_id=?", (batch_id, job_id)).rowcount == 1
+
+    def open_imports(self, series_key: str) -> list[Job]:
+        """Unfinished jobs of one title that an import started (not the ones started by hand)."""
+        return [Job(**dict(r)) for r in self._q(
+            f"SELECT * FROM jobs WHERE series_key=? AND source IN ('sonarr','radarr') "
+            f"AND state IN ({','.join('?' * len(ACTIVE))}) ORDER BY id", (series_key, *ACTIVE)).fetchall()]
 
     def record(self, source: str, title: str, video_path: str, lang: str, series_key: str | None,
                detail: str, cost_usd: float, usage: dict | None = None, model: str = "") -> int:
@@ -211,13 +276,16 @@ class Store:
         return self._q("UPDATE jobs SET state=?, detail=?, updated=? WHERE id=? AND state=?",
                        (to_state, detail[:2000], time.time(), job_id, from_state)).rowcount == 1
 
-    def set_batched(self, job_id: int, batch_id: str, detail: str, est_usd: float = 0.0, source_pin: str = ""):
-        self._q("UPDATE jobs SET state='batched', batch_id=?, detail=?, est_usd=?, source_pin=?, updated=? WHERE id=?",
-                (batch_id, detail[:2000], est_usd, source_pin, time.time(), job_id))
+    def set_batched(self, job_id: int, batch_id: str, detail: str, est_usd: float = 0.0, source_pin: str = "") -> bool:
+        """False: the job was cancelled in the meantime."""
+        return self._q("UPDATE jobs SET state='batched', batch_id=?, detail=?, est_usd=?, source_pin=?, updated=? "
+                       "WHERE id=? AND state<>'cancelled'",
+                       (batch_id, detail[:2000], est_usd, source_pin, time.time(), job_id)).rowcount == 1
 
     def reserved(self) -> float:
-        """Estimated cost of batch requests already submitted but not yet paid."""
-        r = self._q("SELECT COALESCE(SUM(est_usd),0) FROM jobs WHERE state='batched'").fetchone()
+        """Estimated cost of batch requests already submitted but not yet paid (cancelled ones may still be charged)."""
+        r = self._q("SELECT (SELECT COALESCE(SUM(est_usd),0) FROM jobs WHERE state='batched') "
+                    "+ (SELECT COALESCE(SUM(est_usd),0) FROM settling)").fetchone()
         return float(r[0])
 
     def batched(self) -> dict[str, list[Job]]:
@@ -227,14 +295,15 @@ class Store:
         return out
 
     def to_live(self, job_id: int, detail: str):
-        self._q("UPDATE jobs SET mode='live', state='queued', batch_id='', detail=?, updated=? WHERE id=?",
+        self._q("UPDATE jobs SET mode='live', state='queued', batch_id='', detail=?, updated=? WHERE id=? AND state<>'cancelled'",
                 (detail[:2000], time.time(), job_id))
 
     # ---- waiting for Bazarr to deliver a source subtitle
     def set_waiting(self, job_id: int, detail: str):
-        self._q("UPDATE jobs SET state='waiting_source', detail=?, wait_since=CASE WHEN wait_since>0 THEN wait_since "
-                "ELSE ? END, updated=? WHERE id=?", (detail[:2000], time.time(), time.time(), job_id))
-        self._log(job_id, "waiting_source", detail)
+        if self._q("UPDATE jobs SET state='waiting_source', detail=?, wait_since=CASE WHEN wait_since>0 THEN wait_since "
+                   "ELSE ? END, updated=? WHERE id=? AND state<>'cancelled'",
+                   (detail[:2000], time.time(), time.time(), job_id)).rowcount:
+            self._log(job_id, "waiting_source", detail)
 
     def waiting(self) -> list[Job]:
         return [Job(**dict(r)) for r in self._q("SELECT * FROM jobs WHERE state='waiting_source' ORDER BY id").fetchall()]
@@ -319,17 +388,18 @@ class Store:
         return out
 
     def prune_jobs(self, days: int) -> int:
-        """Forget old jobs that carry no money: skipped / no source / failed with zero cost.
+        """Forget old jobs that carry no money: skipped / no source / failed / cancelled with zero cost.
         Paid rows stay (they are the spend ledger)."""
         cutoff = time.time() - days * 86400
-        n = self._q("DELETE FROM jobs WHERE updated < ? AND cost_usd = 0 AND state IN ('skipped','no_source','failed')",
+        n = self._q("DELETE FROM jobs WHERE updated < ? AND cost_usd = 0 AND state IN ('skipped','no_source','failed','cancelled')",
                     (cutoff,)).rowcount
         self._q("PRAGMA wal_checkpoint(TRUNCATE)")
         return n
 
     def set_state(self, job_id: int, state: str, detail: str = ""):
-        self._q("UPDATE jobs SET state=?, detail=?, updated=? WHERE id=?", (state, detail[:2000], time.time(), job_id))
-        self._log(job_id, state, detail)
+        if self._q("UPDATE jobs SET state=?, detail=?, updated=? WHERE id=? AND state<>'cancelled'",
+                   (state, detail[:2000], time.time(), job_id)).rowcount:
+            self._log(job_id, state, detail)
 
     def resume_paused(self) -> int:
         return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='paused_budget'", (time.time(),)).rowcount
@@ -388,7 +458,7 @@ class Store:
         # a needs_review job already wrote its file, so its retry must be allowed to replace it
         return self._q("UPDATE jobs SET state='queued', detail='', wait_since=0, updated=?, "
                        "redo=CASE WHEN state='needs_review' THEN 1 ELSE redo END WHERE id=? AND state IN "
-                       "('failed','needs_review','no_source','paused_budget','waiting_source')", (time.time(), job_id)).rowcount == 1
+                       "('failed','needs_review','no_source','paused_budget','waiting_source','cancelled')", (time.time(), job_id)).rowcount == 1
 
     def avg_cost(self, default: float = 0.31, model: str | None = None, min_jobs: int = 1):
         """Average cost of the last 50 translations; with `model`, only jobs that model did (so switching

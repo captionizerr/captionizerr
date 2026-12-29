@@ -102,6 +102,7 @@ Both take precedence and show as "Set on the server". See the commented block in
 | Job **Needs review**: "incomplete source … stops at 50:41" | The video's subtitle track ends early and no complete one was found | Connect Bazarr (it is asked for one automatically), or put a complete subtitle next to the video, then **Re-translate** |
 | Subtitles run early or late | The source subtitle was timed for another release | Connect Whisper and press **Re-sync to speech** on the job's page |
 | Job fails: "can't read the video" | The file couldn't be opened, often a network-share hiccup | Check the mount on the CaptionizeRR host, then **Retry** |
+| Job fails: "can't write to …" | CaptionizeRR's user may not create files in the video's folder | Fix the folder's permissions (or the mount), then **Retry**. If it was already translated, the retry is free |
 | Job stays **Needs review** after you fixed the line | A flagged line is still over a limit (e.g. reading speed) | Fix it further, or press **Mark as reviewed** in the editor if it is fine |
 | Job **waiting**: "Video busy" | The video can't be read right now, often because a torrent client is still seeding it over a network share | Nothing: it is retried every 30 minutes for a day |
 | Job **Paused (budget)** | The monthly cap was reached | Raise it in **Settings → General**, then **Resume** on the dashboard |

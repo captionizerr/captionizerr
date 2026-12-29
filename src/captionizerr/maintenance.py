@@ -11,7 +11,8 @@ What grows, and how it is kept in check:
 - config/context, feedback,     notes, corrections and settings of a series are kept after it is deleted (reused if it
   series settings              comes back); Settings > System lists ones no longer in Sonarr/Radarr, deleted only by hand
 - config/backup                daily consistent DB snapshot (newest 7): back up this folder, not the live db
-- jobs table                   unpaid skipped/no-source/failed rows older than `keep_days` (paid rows = ledger, kept)
+- jobs table                   unpaid skipped/no-source/failed/cancelled rows older than `keep_days` (paid rows = ledger, kept)
+- config/failed                translations whose file couldn't be written, for a Retry -> 30 days
 - library orphans              our `*.captionizerr.*` files whose video is gone (Sonarr/Radarr upgrade or
                                delete) -> moved to config/orphans after being seen twice 24 h apart, deleted
                                from there after 30 days. Nothing else in the library is ever touched.
@@ -52,7 +53,7 @@ def _size(p: Path) -> int:
 def storage(s) -> dict[str, int]:
     d = Path(s.data_dir)
     return {k: _size(d / k) if (d / k).exists() else 0
-            for k in ("cache", "history", "orphans", "feedback", "tmp", "context", "backup", "sources")} | {
+            for k in ("cache", "history", "orphans", "feedback", "tmp", "context", "backup", "sources", "failed")} | {
         "db": sum(_size(p) for p in d.glob("captionizerr.db*"))}
 
 
@@ -126,6 +127,16 @@ def clean_sources(s) -> int:
             if not out.exists() and _old(meta, 30):
                 for f in list(d.glob(meta.stem + ".*")):
                     f.unlink(missing_ok=True)
+                n += 1
+    return n
+
+
+def clean_failed(s) -> int:
+    d, n = Path(s.data_dir) / "failed", 0
+    if d.is_dir():
+        for p in d.iterdir():
+            if p.is_file() and _old(p, 30):
+                p.unlink(missing_ok=True)
                 n += 1
     return n
 
@@ -205,7 +216,7 @@ def run(s, store) -> dict:
     t0 = time.time()
     rep: dict = {}
     for name, fn in (("tmp", clean_tmp), ("cache", clean_cache), ("history", clean_history),
-                     ("sources", clean_sources), ("feedback_lines", clean_feedback)):
+                     ("sources", clean_sources), ("failed", clean_failed), ("feedback_lines", clean_feedback)):
         try:
             rep[name] = fn(s)
         except Exception as e:                    # one failing step must not stop the others

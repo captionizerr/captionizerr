@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 
 import copy
 
+from . import cancel
 from .cues import Cue, SubtitleDoc, is_mostly_caps, sentence_case, two_lines
 from .pricing import Usage, cost
 from .profile import Profile
@@ -105,11 +106,14 @@ def first_request(doc: SubtitleDoc, profile: Profile, series_context: str | None
 
 def translate(doc: SubtitleDoc, profile: Profile, provider: Provider,
               series_context: str | None = None, title: str | None = None,
-              log=print, max_fix_rounds: int = 2, first=None, prefilled: dict[int, str] | None = None) -> Result:
+              log=print, max_fix_rounds: int = 2, first=None, prefilled: dict[int, str] | None = None,
+              on_step=None) -> Result:
     """`first`: a ProviderResult for the main request that already arrived via the Batch API;
     the pipeline then only runs the (small, live) missing-cue and fix requests.
     `prefilled`: translations reused from a previous release; only the other cues are sent,
-    and reused lines are never rewritten by fix rounds (they may carry the viewer's edits)."""
+    and reused lines are never rewritten by fix rounds (they may carry the viewer's edits).
+    `on_step`: called with each Step as soon as its answer is in, so its cost is on record even if
+    a later request fails or the job is cancelled (not for `first`: the caller already has that one)."""
     send = cues_to_send(doc)
     valid = {c.index for c in send}
     by_index = {c.index: c for c in doc.cues} | {c.index: c for c in send}
@@ -129,9 +133,12 @@ def translate(doc: SubtitleDoc, profile: Profile, provider: Provider,
         return out
 
     def call(name: str, work: str, allowed: set[int] | None = None) -> dict[int, str]:
+        cancel.check()                       # a cancelled job starts no new paid request
         t0 = time.monotonic()
         res = provider.complete(system, context, work)
         steps.append(Step(name, res.model, res.usage, time.monotonic() - t0, res.notes))
+        if on_step:
+            on_step(steps[-1])
         log(f"  {name}: {res.usage.input_tokens}+{res.usage.cache_read_tokens}cr+{res.usage.cache_write_tokens}cw in, "
             f"{res.usage.output_tokens} out"
             f"{f' ({res.thinking_tokens} thinking)' if res.thinking_tokens else ''}, {time.monotonic() - t0:.0f}s {' '.join(res.notes)}")

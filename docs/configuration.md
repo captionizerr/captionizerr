@@ -53,18 +53,23 @@ Secrets from 1 or 2 show as "Set on the server" and can't be changed in the UI. 
 
 | Path | What | Cleanup |
 |---|---|---|
-| `captionizerr.db` | jobs, spend ledger, settings, per-series overrides | unpaid failed or skipped jobs after 180 days |
+| `captionizerr.db` | jobs, spend ledger, settings, per-series overrides | unpaid failed, skipped or cancelled jobs after 180 days |
 | `context/<series>.md` | series notes | never automatically; Settings → System → *Notes for removed series* deletes those of series no longer in Sonarr/Radarr |
 | `cache/` | extracted source tracks | 60 days unused, 1 GB cap |
 | `history/` | previous versions of edited files | newest 10 per file, 180 days |
 | `feedback/` | editor corrections per series | last 1000; removed with the notes above |
 | `orphans/` | our files whose video disappeared, and translations replaced after an upgrade | 30 days |
+| `failed/` | translations whose subtitle file couldn't be written; **Retry** on the job writes them | written, or 30 days |
 | `sources/` | the source each translation was made from (re-timing, editor, evals) | 30 days after the translation is gone |
 | `secrets.json` | keys and passwords entered in the UI (mode 600; the UI password as a PBKDF2 hash) | never |
 | `backup/` | daily consistent database snapshot (newest 7): **back up this folder, not the live `captionizerr.db`** | 7 kept |
 | `evals/` | your quality check cases (private) | never |
 
 Back up everything in `/config` except `cache/`, `tmp/` and the live `captionizerr.db*` files. The UI shows which settings were changed there and override the environment, with a reset button.
+
+## Cancelling a job from a script
+
+`POST /api/jobs/{id}/cancel` with the webhook key (`X-Api-Key` header). 200: cancelled; 404: no such job; 409: already finished, or its file is being written.
 
 ## Monitoring
 

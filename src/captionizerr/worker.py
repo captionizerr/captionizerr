@@ -18,11 +18,12 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import bible, cues as cuesmod
-from . import langs, maintenance, media, reuse, speechsync
+from . import bible, cancel, cues as cuesmod
+from . import langs, maintenance, media, reuse, speechsync, unwritten
 from .arr import Arr, radarr_id_for_path, sonarr_ids_for_path
 from .bazarr import Bazarr
 from .config import Settings
@@ -32,10 +33,10 @@ from .pipeline import cues_to_send, first_request, translate
 from .pricing import cost as price_of
 from .pricing import price
 from .profile import Profile
-from .providers.base import CreditError
+from .providers.base import CreditError, ProviderResult
 from .prompt import context_block, episode_block, system_prompt
 from .store import Job, Store, month_now
-from .writer import WriteRefused, replace_own, target_path, write_next_to
+from .writer import WriteRefused, check_writable, replace_own, target_path, write_next_to
 
 log = logging.getLogger("captionizerr.worker")
 
@@ -79,6 +80,9 @@ class Worker:
         self.current: Job | None = None
         self._last: dict[str, float] = {}
         self._batch_cap: tuple | None = None
+        self._stops: dict[int, threading.Event] = {}     # jobs being worked on -> their cancel signal
+        self._writing: set[int] = set()                  # ...of which past the point of no return
+        self._cancel_lock = threading.Lock()
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -92,6 +96,81 @@ class Worker:
     def stop(self):
         self._stop.set()
         self._wake.set()
+
+    # ------------------------------------------------------------ cancelling
+    @contextmanager
+    def working_on(self, job: Job):
+        """Everything done for one job happens in here, so that cancel() can stop it. A cancelled job
+        leaves this block quietly; its row already says so, and the last word on it is added here."""
+        stop = threading.Event()
+        with self._cancel_lock:
+            self._stops[job.id] = stop
+        try:
+            now = self.store.get(job.id)
+            if now and now.state == "cancelled":         # between being picked up and getting here
+                stop.set()
+            with cancel.scope(stop):
+                yield
+        except cancel.Cancelled:
+            pass
+        finally:
+            with self._cancel_lock:
+                self._stops.pop(job.id, None)
+                self._writing.discard(job.id)
+                stopped = stop.is_set()
+            if stopped:
+                self._say_cancelled(job.id)
+
+    def _say_cancelled(self, job_id: int):
+        j = self.store.get(job_id)
+        paid = f"; ${j.cost_usd:.2f} had already been spent" if j and j.cost_usd else ""
+        self.store.cancelled_detail(job_id, f"cancelled while running; no subtitle file was written{paid}")
+
+    def start_writing(self, job: Job):
+        """From here on the job can't be cancelled: either the cancel came first and nothing is
+        written, or the file is written and the job finishes."""
+        with self._cancel_lock:
+            cancel.check()
+            self._writing.add(job.id)
+
+    def stopping(self, job_id: int) -> bool:
+        """Still being worked on (a cancelled job may be waiting for the answer to its last request)."""
+        with self._cancel_lock:
+            return job_id in self._stops
+
+    def cancel(self, job_id: int) -> tuple[bool, str]:
+        """Cancel a queued, waiting, paused, batched or running job. Returns (done, what happened)."""
+        with self._cancel_lock:
+            if job_id in self._writing:
+                return False, "too late to cancel: its subtitle file is already being written"
+            stop = self._stops.get(job_id)
+            stopping = "cancelled; stopping. A request already sent to the AI is still charged"
+            was = self.store.cancel(job_id, stopping if stop else "cancelled")
+            if was is None:
+                return False, "it is not queued or running"
+            if stop:
+                stop.set()                               # the worker adds how it ended
+                return True, stopping
+        what = self._cancel_in_batch(was.batch_id) if was.state == "batched" else "cancelled before it was translated"
+        self.store.cancelled_detail(job_id, what)
+        return True, what
+
+    def _cancel_in_batch(self, batch_id: str) -> str:
+        """The API can only cancel a whole batch, so it is cancelled once no other job needs it."""
+        if batch_id in self.store.batched():
+            return ("cancelled; its result will be thrown away. Other jobs share the batch, so this part "
+                    "keeps running and may still be charged")
+        try:
+            self.batch_provider().cancel_batch(batch_id)
+        except Exception as e:                           # poll_batches tries again
+            log.warning("batch %s: cancel failed: %s", batch_id, e)
+            return "cancelled; the batch couldn't be cancelled yet (trying again), so it may still be charged"
+        return "cancelled, and so was its batch; parts that were already finished may still be charged"
+
+    def record_step(self, job: Job):
+        """For translate(on_step=...): put each request's cost on the job as soon as it is answered."""
+        return lambda st: self.store.add_cost(job.id, price_of(st.model, st.usage, st.batch) or 0.0,
+                                              vars(st.usage), st.model)
 
     def batch_capable(self) -> bool:
         """Whether the configured provider has a Batch API. Cached per provider setting, so the
@@ -160,9 +239,11 @@ class Worker:
         except (KeyError, ValueError, TypeError):
             return None
 
-    def prepare(self, job: Job, provider, ask_bazarr: bool = True,
+    def prepare(self, job: Job, provider, paid: bool = False,
                 pinned: media.Source | None = None) -> Prepared | None:
-        """Everything before the model call. Returns None when the job was finished or parked here."""
+        """Everything before the model call. Returns None when the job was finished or parked here.
+        `paid`: the translation already exists (batch result, or kept after a failed write), so don't
+        ask Bazarr for a better source, don't draft notes, and don't give up on an unwritable folder yet."""
         s, store = self.s, self.store
         video = s.map_path(job.video_path)
         if not s.in_library(video):
@@ -187,6 +268,9 @@ class Worker:
                                                 "not translated (Settings → General). Start it by hand to translate anyway")
                 return None
             already = f"the video already has {job.lang.upper()} subtitles ({names})"
+        if not paid and (problem := check_writable(video)):      # before anything slow or paid
+            store.finish(job.id, "failed", f"{problem}, then Retry. Nothing was translated")
+            return None
         try:
             auto_sync = s.whisper_url if s.speech_sync in ("auto", "all") else ""
             src = pinned or media.find_source(video, s.cache_dir, s.source_langs, job.lang, s.any_source,
@@ -229,7 +313,7 @@ class Worker:
             cut = None                     # another subtitle ends there too: only the last line was stretched
         if cut is not None:
             where = f"{media.clock(cut)} of {media.clock(duration * 1000)}" if duration else media.clock(cut)
-            if ask_bazarr and not job.wait_since and self._ask_bazarr_quietly(job):
+            if not paid and not job.wait_since and self._ask_bazarr_quietly(job):
                 store.set_waiting(job.id, f"{CUT_PREFIX} the {src.lang} subtitle ({src.origin}) stops at {where}; "
                                           f"asked Bazarr for a complete one, translating anyway in "
                                           f"{s.bazarr_wait_hours:g} h if none arrives")
@@ -250,7 +334,7 @@ class Worker:
         ser = store.series(job.series_key) if job.series_key else None
         profile = s.profile(job.lang, src.lang, (ser or {}).get("tone"))
         context = self.context_for(job.series_key)
-        if context is None and s.auto_notes and job.series_key:
+        if context is None and s.auto_notes and job.series_key and not paid:
             context = self.make_notes(job, doc, provider)
         prep = Prepared(video, doc, profile, context, src, warning=warning, note=note)
         self.find_reuse(prep, job)
@@ -319,11 +403,28 @@ class Worker:
 
     # ------------------------------------------------------------ live job
     def process(self, job: Job):
-        if job.source == "sync":
-            self.resync(job)
-            return
+        with self.working_on(job):
+            cancel.check()
+            if job.source == "sync":
+                self.resync(job)
+            else:
+                self.translate_job(job)
+
+    def translate_job(self, job: Job):
         self.store.set_state(job.id, "running", "reading the video's subtitle tracks (a large file can take a few minutes)")
         provider = self.provider_factory()
+        kept = unwritten.load(self.failed_dir, job.id)
+        if kept:                                         # translated before, but the file couldn't be written
+            prep = self.prepare(job, provider, paid=True, pinned=kept.source if kept.source.path.is_file() else None)
+            if prep is None:
+                return
+            res = kept.result(prep.doc, prep.profile)
+            if res:
+                log.info("job %s: writing the translation kept from the failed attempt", job.id)
+                self.finalize(job, prep, res)
+                return
+            log.info("job %s: the source changed since the failed attempt; translating again", job.id)
+            unwritten.drop(self.failed_dir, job.id)
         prep = self.prepare(job, provider)
         if prep is None:
             return
@@ -337,8 +438,12 @@ class Worker:
         self.store.set_state(job.id, "running", f"{what}, est ${est:.2f}")
         res = translate(prep.doc, prep.profile, provider, series_context=prep.context, title=job.title,
                         log=lambda m: log.info("job %s %s", job.id, m.strip()),
-                        prefilled=prep.reuse.translations if prep.reuse else None)
+                        prefilled=prep.reuse.translations if prep.reuse else None, on_step=self.record_step(job))
         self.finalize(job, prep, res)
+
+    @property
+    def failed_dir(self) -> Path:
+        return self.s.data_dir / "failed"
 
     def resync(self, job: Job):
         """Move an existing translation onto the speech: its source's lines are found in a Whisper
@@ -371,6 +476,7 @@ class Worker:
         if not any(moves):
             store.finish(job.id, "done", speechsync.summary(moves), str(out))
             return
+        self.start_writing(job)
         before = [(c.start_ms, c.end_ms) for c in src.cues]
         speechsync.apply(src.cues, moves)
         new = {b: (c.start_ms, c.end_ms) for b, c in zip(before, src.cues)}
@@ -401,17 +507,33 @@ class Worker:
                      str(out), 0.0, {}, "whisper")
 
     def finalize(self, job: Job, prep: Prepared, res):
+        """Write the file and close the job. The cost is already on record (record_step)."""
         s, store = self.s, self.store
-        out_text = cuesmod.render(prep.doc, res.translations)
+        self.start_writing(job)
         try:
+            out_text = cuesmod.render(prep.doc, res.translations)
             existing = target_path(prep.video, job.lang, prep.doc.fmt)
             if job.redo and existing.exists():
                 out = replace_own(existing, out_text, s.history_dir)    # previous version stays in editor history
             else:
                 out = write_next_to(prep.video, job.lang, prep.doc.fmt, out_text)
         except WriteRefused as e:
-            store.finish(job.id, "skipped", str(e), cost_usd=res.cost() or 0, usage=vars(res.usage))
+            store.finish(job.id, "skipped", str(e))
             return
+        except Exception as e:                           # paid for: keep it, so that a Retry only has to write it
+            log.exception("job %s: subtitle not written", job.id)
+            why = (f"can't write to {prep.video.parent} ({e.strerror or e})" if isinstance(e, OSError)
+                   else f"{type(e).__name__}: {e}")
+            try:
+                copy = unwritten.save(self.failed_dir, job.id, prep.doc, prep.source, res)
+                kept = (f"The translation is kept in config/failed/{copy.name}: fix the cause and press Retry, "
+                        "it is written without translating again")
+            except Exception as e2:
+                log.warning("job %s: translation not kept: %s", job.id, e2)
+                kept = f"The translation couldn't be kept either ({e2})"
+            store.finish(job.id, "failed", f"translated, but the subtitle file wasn't written: {why}. {kept}")
+            return
+        unwritten.drop(self.failed_dir, job.id)
         state = "needs_review" if res.needs_review or prep.warning else "done"
         cost = res.cost()
         used_model = res.steps[0].model if res.steps else ""
@@ -444,7 +566,7 @@ class Worker:
                 maintenance.quarantine(s, prep.previous)        # replaced: out of the library, kept 30 days
         except Exception as e:
             log.warning("job %s: source copy / quarantine: %s", job.id, e)
-        store.finish(job.id, state, detail, str(out), cost, vars(res.usage), used_model)
+        store.finish(job.id, state, detail, str(out), model=used_model)
         forced_cost = self.translate_forced(job, prep)
         refresh_all(s, [job.video_path])
         self.notify_done(job, prep.doc, res, state, cost + forced_cost)
@@ -458,6 +580,7 @@ class Worker:
         """Also translate the forced track, if the file has one, into `….<lang>.forced.<fmt>`.
         Small (tens of lines), always live. Never fails the main job. Returns its cost."""
         s = self.s
+        paid: list = []
         try:
             if not job.redo and (target_path(prep.video, job.lang, "srt", True).exists()
                                  or target_path(prep.video, job.lang, "ass", True).exists()):
@@ -471,7 +594,7 @@ class Worker:
             provider = self.provider_factory()
             res = translate(doc, s.profile(job.lang, src.lang, prep.profile.tone), provider,
                             series_context=prep.context, title=f"{job.title} (forced: foreign-language lines and signs)",
-                            log=lambda m: log.info("job %s forced %s", job.id, m.strip()))
+                            log=lambda m: log.info("job %s forced %s", job.id, m.strip()), on_step=paid.append)
             text = cuesmod.render(doc, res.translations)
             existing = target_path(prep.video, job.lang, doc.fmt, True)
             out = (replace_own(existing, text, self.s.history_dir) if job.redo and existing.exists()
@@ -483,7 +606,13 @@ class Worker:
             return c
         except Exception as e:
             log.warning("job %s: forced track not translated: %s", job.id, e)
-            return 0.0
+            if not paid:
+                return 0.0
+            used = sum((st.usage for st in paid[1:]), paid[0].usage)
+            c = sum(price_of(st.model, st.usage) or 0.0 for st in paid)
+            self.store.record("forced", f"{job.title}: forced track", job.video_path, job.lang, job.series_key,
+                              f"not finished: {type(e).__name__}: {e}", c, vars(used), paid[0].model)
+            return c
 
     # ------------------------------------------------------------ backlog via the Batch API
     def submit_batch(self):
@@ -499,24 +628,34 @@ class Worker:
         for job in jobs:
             if not self.store.claim(job.id, "queued", "running", "preparing for batch"):
                 continue
-            try:
-                prep = self.prepare(job, provider)
-                if prep is None:
-                    continue
-                if prep.reuse:                     # mostly carried over: a few live lines beat a batch
-                    self.store.to_live(job.id, "previous release can be re-timed; running live")
-                    self.wake()
-                    continue
-                est = self.estimate(provider, prep.doc, prep.profile, prep.context) / 2
-                if self.over_budget(job, est, reserved):
-                    continue
-                reserved += est
-                items.append((str(job.id), provider.batch_params(*first_request(prep.doc, prep.profile,
-                                                                                prep.context, job.title))))
-                sent.append((job, est, prep.source))
-            except Exception as e:
-                log.exception("batch prep failed for job %s", job.id)
-                self.store.finish(job.id, "failed", f"{type(e).__name__}: {e}")
+            with self.working_on(job):
+                try:
+                    cancel.check()
+                    if unwritten.load(self.failed_dir, job.id):
+                        self.store.to_live(job.id, "already translated; only the file is still to be written")
+                        self.wake()
+                        continue
+                    prep = self.prepare(job, provider)
+                    if prep is None:
+                        continue
+                    if prep.reuse:                 # mostly carried over: a few live lines beat a batch
+                        self.store.to_live(job.id, "previous release can be re-timed; running live")
+                        self.wake()
+                        continue
+                    est = self.estimate(provider, prep.doc, prep.profile, prep.context) / 2
+                    if self.over_budget(job, est, reserved):
+                        continue
+                    params = provider.batch_params(*first_request(prep.doc, prep.profile, prep.context, job.title))
+                    cancel.check()
+                    reserved += est
+                    items.append((str(job.id), params))
+                    sent.append((job, est, prep.source))
+                except Exception as e:
+                    log.exception("batch prep failed for job %s", job.id)
+                    self.store.finish(job.id, "failed", f"{type(e).__name__}: {e}")
+        gone = {job.id for job, _, _ in sent if self.store.get(job.id).state == "cancelled"}   # while others were prepared
+        items = [x for x in items if int(x[0]) not in gone]
+        sent = [x for x in sent if x[0].id not in gone]
         if not items:
             return
         try:
@@ -530,8 +669,9 @@ class Worker:
                 self.store.finish(job.id, "failed", f"batch submit failed: {e}")
             return
         for job, est, src in sent:
-            self.store.set_batched(job.id, bid, f"in batch {bid} (est ${est:.2f}); results within 24 h", est,
-                                   json.dumps({"path": str(src.path), "lang": src.lang, "origin": src.origin}))
+            if not self.store.set_batched(job.id, bid, f"in batch {bid} (est ${est:.2f}); results within 24 h", est,
+                                          json.dumps({"path": str(src.path), "lang": src.lang, "origin": src.origin})):
+                self.store.settle_later(bid, job.id, est)        # cancelled during the submit: may be charged
         log.info("submitted batch %s with %d jobs, est $%.2f", bid, len(sent), reserved)
 
     def batch_provider(self):
@@ -544,18 +684,26 @@ class Worker:
         return AnthropicProvider(model=self.s.model, effort=self.s.effort, api_key=self.s.anthropic_key or None)
 
     def poll_batches(self):
-        groups = self.store.batched()
-        if not groups:
+        groups, settling = self.store.batched(), self.store.settling()
+        if not groups and not settling:
             return
         provider = self.batch_provider()
-        for bid, jobs in groups.items():
+        for bid in list(dict.fromkeys([*groups, *settling])):
+            jobs = groups.get(bid, [])
             try:
-                if provider.batch_status(bid) != "ended":
+                status = provider.batch_status(bid)
+                if status != "ended":
+                    if not jobs and status == "in_progress":     # only cancelled jobs left in it
+                        provider.cancel_batch(bid)
                     continue
                 results = provider.batch_results(bid)
             except Exception as e:
                 log.warning("batch %s: %s", bid, e)
                 continue
+            for job_id in settling.get(bid, []):                 # cancelled, but this part was finished: charged
+                r = results.get(str(job_id))
+                if self.store.settled(bid, job_id) and isinstance(r, ProviderResult):
+                    self.store.add_cost(job_id, price_of(r.model, r.usage, True) or 0.0, vars(r.usage), r.model)
             for job in jobs:
                 self.finish_batched(job, results.get(str(job.id)), provider)
 
@@ -568,18 +716,20 @@ class Worker:
             store.to_live(job.id, f"batch: {result or 'no result'}; retrying live")
             self.wake()
             return
-        try:
-            prep = self.prepare(job, provider, ask_bazarr=False,   # the batch is already paid for
-                                pinned=self.pinned_source(job))
-            if prep is None:
-                return
-            res = translate(prep.doc, prep.profile, provider, series_context=prep.context, title=job.title,
-                            log=lambda m: log.info("job %s %s", job.id, m.strip()), first=result)
-            self.finalize(job, prep, res)
-        except Exception as e:
-            log.exception("batch job %s failed", job.id)
-            store.finish(job.id, "failed", f"{type(e).__name__}: {e}",
-                         cost_usd=price_of(result.model, result.usage, True) or 0)
+        store.add_cost(job.id, price_of(result.model, result.usage, True) or 0.0, vars(result.usage), result.model)
+        with self.working_on(job):
+            try:
+                cancel.check()
+                prep = self.prepare(job, provider, paid=True, pinned=self.pinned_source(job))
+                if prep is None:
+                    return
+                res = translate(prep.doc, prep.profile, provider, series_context=prep.context, title=job.title,
+                                log=lambda m: log.info("job %s %s", job.id, m.strip()), first=result,
+                                on_step=self.record_step(job))
+                self.finalize(job, prep, res)
+            except Exception as e:
+                log.exception("batch job %s failed", job.id)
+                store.finish(job.id, "failed", f"{type(e).__name__}: {e}")
 
     # ------------------------------------------------------------ Bazarr fallback
     def may_transcribe(self, job: Job) -> bool:
@@ -731,6 +881,7 @@ class Worker:
                         break
             except Exception as e:                       # notes are a bonus, never block the job
                 log.warning("notes: Sonarr lookup failed: %s", e)
+        cancel.check()
         try:
             text, res = bible.generate_notes(provider, title, overview, job.lang, doc.cues)
         except Exception as e:

@@ -36,7 +36,7 @@ log = logging.getLogger("captionizerr.web")
 
 HERE = Path(__file__).parent
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
-from ..store import STATES
+from ..store import ACTIVE, STATES
 
 
 _ORIGIN = {"embedded": "the built-in {L} track",
@@ -165,7 +165,8 @@ def gone_videos(paths, roots) -> set[str]:
             gone.add(p)
     return gone
 STATE_LABEL = {"queued": "Queued", "running": "Running", "batched": "In batch", "waiting_source": "Waiting for source", "done": "Done", "needs_review": "Needs review",
-               "failed": "Failed", "paused_budget": "Paused (budget)", "skipped": "Skipped", "no_source": "No source"}
+               "failed": "Failed", "paused_budget": "Paused (budget)", "skipped": "Skipped", "no_source": "No source",
+               "cancelled": "Cancelled"}
 # calibrated output/input ratio and default sizes, for the per-episode price hint on the providers page
 EP_IN, EP_OUT = 16_000, 12_000
 
@@ -205,7 +206,7 @@ def _ep_cost(model: str) -> float:
 def register(app: FastAPI) -> None:
     store, s = app.state.store, app.state.settings
     templates = Jinja2Templates(directory=str(HERE / "templates"))
-    templates.env.globals.update(version=__version__, state_label=STATE_LABEL, lang_names=LANG_NAMES)
+    templates.env.globals.update(version=__version__, state_label=STATE_LABEL, lang_names=LANG_NAMES, active_states=ACTIVE)
     templates.env.filters["money"] = lambda v: f"${v:.3f}" if 0 < (v or 0) < 0.1 else f"${(v or 0):.2f}"
     templates.env.filters["datefmt"] = lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y") if t else ""
     templates.env.filters["human"] = human_detail
@@ -241,7 +242,7 @@ def register(app: FastAPI) -> None:
         all_jobs = store.list(300)
         side = ("edit", "notes", "forced", "sync")
         groups = {"attention": ("needs_review", "failed", "no_source", "paused_budget"),
-                  "active": ("queued", "running", "batched", "waiting_source"), "done": ("done", "skipped")}
+                  "active": ("queued", "running", "batched", "waiting_source"), "done": ("done", "skipped", "cancelled")}
         view = state if state in (*groups, "other") or state in STATES else ""
         if view == "other":
             jobs = [j for j in all_jobs if j.source in side]
@@ -295,9 +296,24 @@ def register(app: FastAPI) -> None:
     @app.post("/jobs/{job_id}/retry")
     def job_retry(request: Request, job_id: int):
         _same_origin(request)
+        if app.state.worker.stopping(job_id):
+            return _redirect(f"/jobs/{job_id}", "This job is still stopping. Try again in a moment.", "warn")
         ok = store.requeue(job_id)
         app.state.worker.wake()
         return _redirect("/", f"Job {job_id} queued again." if ok else f"Job {job_id} can't be retried.", "ok" if ok else "warn")
+
+    @app.post("/jobs/{job_id}/cancel")
+    def job_cancel(request: Request, job_id: int):
+        _same_origin(request)
+        ok, what = app.state.worker.cancel(job_id)
+        return _redirect(f"/jobs/{job_id}", f"Job {job_id}: {what}.", "ok" if ok else "warn")
+
+    @app.post("/library/cancel-imports")
+    def cancel_imports(request: Request, key: str = Form(...), back: str = Form("/")):
+        """Cancel one title's unfinished jobs that an import started (offered when automatic is off)."""
+        _same_origin(request)
+        n = sum(app.state.worker.cancel(j.id)[0] for j in store.open_imports(key))
+        return _redirect(local_path(back), f"Cancelled {n} job(s)." if n else "Nothing left to cancel.")
 
     @app.post("/jobs/{job_id}/retranslate")
     def job_retranslate(request: Request, job_id: int):
@@ -420,7 +436,7 @@ def register(app: FastAPI) -> None:
                       override=store.series(key) or {"enabled": True, "langs": [], "tone": ""},
                       context=proposed if proposed is not None else saved, proposed=proposed is not None,
                       corrections=len(bible.corrections(s.feedback_dir, key)), tones=list(TONE_RULES),
-                      avg=episode_estimate(), note=note)
+                      avg=episode_estimate(), note=note, open_imports=store.open_imports(key))
         return resp
 
     def first_source(series_id: int):
@@ -573,7 +589,7 @@ def register(app: FastAPI) -> None:
                       override=store.series(key) or {"enabled": True, "langs": [], "tone": ""},
                       context=proposed if proposed is not None else saved, proposed=proposed is not None,
                       corrections=len(bible.corrections(s.feedback_dir, key)), tones=list(TONE_RULES),
-                      avg=episode_estimate(), note=note,
+                      avg=episode_estimate(), note=note, open_imports=store.open_imports(key),
                       fmt_time=lambda t: datetime.fromtimestamp(t).strftime("%d %b %Y %H:%M"))
 
     @app.post("/library/film/{movie_id}/settings")

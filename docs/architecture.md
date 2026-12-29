@@ -162,9 +162,19 @@ stateDiagram-v2
     needs_review --> queued: Retry
     needs_review --> done: fixed in the editor / Mark as reviewed
     failed --> queued: Retry
+    queued --> cancelled: Cancel
+    running --> cancelled: Cancel
+    batched --> cancelled: Cancel
+    waiting_source --> cancelled: Cancel
+    paused_budget --> cancelled: Cancel
+    cancelled --> queued: Retry
 ```
 
 "Waiting" has three reasons: no source yet (Bazarr was asked), a source that stops early (Bazarr was asked for a complete one; after 3 hours the job uses what there is), and a video that can't be read right now (for example still being seeded over a network share; retried every 30 minutes for a day). A review closes when a save in the editor leaves only soft notes, or with **Mark as reviewed**.
+
+**Cancel** is final at once, so a restart can't bring the job back. A running job stops at its next step: ffmpeg is killed, no new model request starts, and nothing is written. A request the model is already answering can't be taken back, so its cost is recorded. Once the subtitle file is being written it is too late to cancel. In a batch, single requests can't be cancelled: the whole batch is, when no other job needs it. Until the batch ends, the job's estimate stays reserved against the budget; then what was really charged is added to the job.
+
+**Nothing paid is lost.** Before the first model request (and before a batch is sent) the job creates and removes a temp file next to the video, so an unwritable folder costs nothing. If the write still fails at the end, the translation is kept in `config/failed/` and **Retry** writes it for free. Each request's cost is put on the job as soon as it is answered, so failed, cancelled and interrupted jobs count against the cap too.
 
 "In progress" on the dashboard covers queued, running, batched and waiting for a source. "Needs attention" covers needs review, failed, no source and paused.
 

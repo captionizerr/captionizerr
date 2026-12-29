@@ -2,11 +2,13 @@
 
 It creates `<video stem>.captionizerr.<lang>[.forced].<srt|ass>` and nothing else:
 no overwrite, no delete, no other extension, no path outside the video's folder.
+(`check_writable` creates one empty, uniquely named temp file there and removes it again.)
 """
 from __future__ import annotations
 
 import os
 import re
+import uuid
 from pathlib import Path
 
 TAG = "captionizerr"
@@ -56,6 +58,19 @@ def move_sidecars(old_video: Path, new_video: Path) -> list[tuple[Path, Path]]:
         os.rename(src, dest)
         moved.append((src, dest))
     return moved
+
+
+def check_writable(video: Path) -> str:
+    """Can a subtitle be created next to this video? Tried for real, with the flags write_next_to
+    uses, because permission bits say little on network shares. Returns "" or what is wrong."""
+    folder = Path(video).parent
+    probe = folder / f".{TAG}-write-check-{uuid.uuid4().hex}.tmp"
+    try:
+        os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o664))
+        probe.unlink()
+    except OSError as e:
+        return f"can't write to {folder} ({e.strerror or e}): check the folder's permissions"
+    return ""
 
 
 def write_next_to(video: Path, lang: str, fmt: str, content: str, forced: bool = False) -> Path:

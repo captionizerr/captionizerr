@@ -50,7 +50,8 @@
         <td class="c-state"><span class="pill {{ j.state }}">{{ state_label.get(j.state, j.state) }}</span></td>
         <td class="num c-cost">{{ j.cost_usd|money }}</td>
         <td class="c-act" style="white-space:nowrap">{% if j.id not in deleted %}{% if j.id not in replaced and j.output_path and j.output_path.endswith(('.srt', '.ass')) and j.source not in ('edit','notes','forced','sync') %}<a class="btn small" href="/edit?{{ {'path': j.video_path, 'lang': j.lang, 'key': j.series_key or '', 'back': '/', 'view': 'flag' if j.state == 'needs_review' else ''}|urlencode }}">{{ 'Review' if j.state == 'needs_review' else 'Edit' }}</a>{% endif %}
-          {% if j.state in ('failed','needs_review','no_source','waiting_source') %}<form method="post" action="/jobs/{{ j.id }}/retry" class="inline"><button class="small">Retry</button></form>{% endif %}{% endif %}</td>
+          {% if j.state in ('failed','needs_review','no_source','waiting_source','cancelled') %}<form method="post" action="/jobs/{{ j.id }}/retry" class="inline"><button class="small">Retry</button></form>{% endif %}{% endif %}
+          {% if j.state in active_states %}<form method="post" action="/jobs/{{ j.id }}/cancel" class="inline" onsubmit="return confirm('Cancel this job? No subtitle file is written. Anything already sent to the AI is still charged.')"><button class="small">Cancel</button></form>{% endif %}</td>
       </tr>
     {% else %}
       <tr><td colspan="7" class="muted">{% if view %}Nothing here.{% else %}No translations yet. They appear when Sonarr or Radarr imports something, or when you translate from the <a href="/library">Library</a>.{% endif %}</td></tr>

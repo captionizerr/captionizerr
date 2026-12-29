@@ -237,6 +237,17 @@ def create_app(settings: Settings | None = None, provider_factory=None, start_wo
         worker.wake()
         return {"resumed": n}
 
+    @app.post("/api/jobs/{job_id}/cancel")
+    def cancel_job(request: Request, job_id: int):
+        """Cancel a queued, waiting, paused, batched or running job; 409 when it is already finished."""
+        require_key(request)
+        if not store.get(job_id):
+            raise HTTPException(404, "no such job")
+        ok, what = worker.cancel(job_id)
+        if not ok:
+            raise HTTPException(409, what)
+        return {"cancelled": job_id, "detail": what}
+
     @app.get("/api/jobs")
     def jobs(limit: int = 50):
         return [vars(j) for j in store.list(limit)]

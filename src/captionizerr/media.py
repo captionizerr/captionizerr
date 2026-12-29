@@ -14,7 +14,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import langs
+from . import cancel, langs
 
 TEXT_CODECS = {"subrip", "ass", "ssa", "mov_text", "webvtt", "text"}
 
@@ -466,7 +466,7 @@ def extract_many(video: Path, streams: list[SubStream], workdir: Path) -> list[t
         out = workdir / f"stream{s.index}.{ext}"
         args += ["-map", f"0:{s.index}", "-c:s", ext, str(out)]
         outs.append((s, out))
-    subprocess.run(args, check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    cancel.run(args, check_code=True, text=True)         # minutes on a large file: stops when the job is cancelled
     return [(s, o) for s, o in outs if o.is_file()]
 
 

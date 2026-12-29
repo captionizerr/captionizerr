@@ -34,6 +34,7 @@ Because it translates the file's own track, the timing is exact for that release
 - **Re-translate:** run an episode again, for example after switching model. Your file is replaced, and the previous version stays in the editor's history.
 - **Share or download (opt-in):** after reviewing a file, upload it to OpenSubtitles.org with your account (always marked as an AI translation, with the episode's own IMDb ID found for you), or download it to share by hand. Nothing is ever shared automatically.
 - **Cost control:** an estimate before every job, a monthly cap (jobs pause and you're notified), and a **backlog at half price** through the Anthropic Batch API.
+- **Cancel any time:** stop a queued, waiting, batched or running job from the dashboard. No file is written and no new AI request is started. Before anything is spent, each job also checks that it can write next to the video.
 - **Providers:** Anthropic (reference), **local models via Ollama** (free, private), or any OpenAI-compatible API (OpenAI, OpenRouter, DeepSeek, vLLM, LM Studio). Each has an effort or thinking setting.
   - **Find models** lists your provider's models, and picking one fills in its price from public price lists, so the budget stays accurate.
   - Every job records which model made it, and estimates follow the model in use.
@@ -45,6 +46,7 @@ Because it translates the file's own track, the timing is exact for that release
 Captionizerr writes into your media library, so the writer is deliberately narrow:
 
 - It only ever **creates** files named `<video>.captionizerr.<lang>.srt|ass`, and only next to videos under `CAPTIONIZERR_LIBRARY_ROOTS`.
+- Before translating, it checks the folder is writable by creating one empty `.captionizerr-write-check-….tmp` file there and removing it at once.
 - New files are created exclusively (never overwriting anything), and no other file is ever touched.
 - Only the editor and **Re-translate** replace a file, and only Captionizerr's own. The previous version is kept outside the library.
 - Videos are opened read-only. ffmpeg writes only to a private temp folder, with `-n` (no overwrite).

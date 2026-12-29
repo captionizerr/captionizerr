@@ -1,0 +1,9 @@
+{# automatic translation is off for this title, but an earlier import still has unfinished jobs #}
+{% if open_imports and not override.enabled %}
+<form method="post" action="/library/cancel-imports" class="card attn" style="margin-bottom:16px">
+  <input type="hidden" name="key" value="{{ key }}"><input type="hidden" name="back" value="{{ back }}">
+  <p>Automatic translation is off, but {{ open_imports|length }} job{{ 's' if open_imports|length != 1 }} started by an earlier import {{ 'are' if open_imports|length != 1 else 'is' }} not finished:
+  {% for j in open_imports[:5] %}<a href="/jobs/{{ j.id }}">{{ j.title }}</a> ({{ state_label[j.state]|lower }}){{ ', ' if not loop.last }}{% endfor %}{{ ' …' if open_imports|length > 5 }}</p>
+  <button>Cancel {{ 'them' if open_imports|length != 1 else 'it' }}</button>
+</form>
+{% endif %}

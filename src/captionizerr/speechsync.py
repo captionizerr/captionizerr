@@ -21,6 +21,8 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from . import cancel
+
 log = logging.getLogger("captionizerr.speechsync")
 
 CHUNK_MS = 300_000          # audio per request
@@ -93,9 +95,9 @@ def _pieces(url: str, video: Path, idx: int, ch: int, lang: str, start_ms: int, 
     t = max(0, start_ms)
     while t < end_ms:
         n = min(CHUNK_MS, end_ms - t)
-        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t / 1000:.3f}", "-t", f"{n / 1000:.3f}",
-                            "-i", str(video), "-map", f"0:a:{idx}", "-af", _pan(ch), "-ar", "16000", "-ac", "1",
-                            "-f", "wav", "-"], capture_output=True, stdin=subprocess.DEVNULL)
+        r = cancel.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{t / 1000:.3f}", "-t", f"{n / 1000:.3f}",
+                        "-i", str(video), "-map", f"0:a:{idx}", "-af", _pan(ch), "-ar", "16000", "-ac", "1",
+                        "-f", "wav", "-"])
         if r.returncode:
             raise SpeechError(f"can't read the audio: {r.stderr.decode(errors='replace').strip()[-160:]}")
         if len(r.stdout) > 32_000:
