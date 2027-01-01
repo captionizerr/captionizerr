@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.12 — 2027-01-01
 
 - **Ask before translating a video that already has subtitles in your language:** Settings → General → *Ask me on import* (`EXISTING_SUBS=ask`). You get an ntfy notification with **Translate** and **Skip** buttons; the same buttons are on the dashboard and the job page. Nothing is read or paid for until you answer. Episodes of one show that are waiting together share one question. The buttons need a public address that your phone can reach.
 - **Models without a known price are no longer counted as free:** their cost is estimated at $4/$20 per 1M tokens, so the monthly cap still stops them, and the job says so. Claude Opus 5.6 and Sonnet 5.6 are in the price list.
