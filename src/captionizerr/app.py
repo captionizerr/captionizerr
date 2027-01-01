@@ -5,6 +5,7 @@ import base64
 import hmac
 import html
 import logging
+import re
 import time
 from datetime import datetime
 from pathlib import Path
@@ -14,7 +15,8 @@ from fastapi.responses import HTMLResponse, PlainTextResponse
 
 from . import __version__
 from .config import Settings
-from .hooks import parse_radarr, parse_sonarr, slug
+from . import filmkeys
+from .hooks import film_key, parse_radarr, parse_sonarr, slug
 from .jellyfin import refresh_all
 from .store import STATES, Store, month_now
 from .worker import Worker
@@ -47,6 +49,12 @@ class Throttle:
 
     def ok(self, who: str) -> None:
         self.fails.pop(who, None)
+
+
+def _folder_key(path: Path) -> str:
+    """Notes key of a video added by path: `Show/Season 1/x.mkv` is a show, `Film (1999)/x.mkv` a film."""
+    m = re.match(r"^(.+) \((\d{4})\)$", path.parent.name)
+    return film_key(m.group(1), m.group(2)) if m else slug(path.parent.parent.name)
 
 
 def _keep_existing(s: Settings, store: Store) -> None:
@@ -84,6 +92,7 @@ def create_app(settings: Settings | None = None, provider_factory=None, start_wo
     env_defaults = copy.deepcopy(s)          # what the environment says, before UI overrides
     s.apply(store.load_settings())          # UI-saved settings override environment defaults
     _keep_existing(s, store)
+    filmkeys.migrate(s, store)
     from . import secret_store
     secrets = secret_store.SecretStore(s.data_dir / "secrets.json")
     secret_store.apply(s, secrets)          # UI-entered secrets, where the server sets none
@@ -103,7 +112,7 @@ def create_app(settings: Settings | None = None, provider_factory=None, start_wo
 
     # Optional login. Webhooks and API clients use the API key instead; health and metrics stay open
     # for monitoring; static files carry nothing private.
-    OPEN = ("/health", "/metrics", "/static/", "/api/hooks/")
+    OPEN = ("/health", "/metrics", "/static/", "/api/hooks/", "/api/ask/")
     throttle = Throttle()
 
     def basic_auth(request: Request) -> tuple[str, str] | None:
@@ -207,6 +216,9 @@ def create_app(settings: Settings | None = None, provider_factory=None, start_wo
             ev, items, renames = parse_radarr(payload)
         else:
             raise HTTPException(404, "unknown source")
+        if arr == "radarr" and items:
+            movie = payload.get("movie") or {}
+            filmkeys.adopt(s, store, movie.get("title") or "movie", movie.get("year"))
         ids = enqueue_items(arr, items)
         moved = handle_renames(renames)
         log.info("%s %s: queued %s, moved %d sidecars", arr, ev, ids, moved)
@@ -224,7 +236,7 @@ def create_app(settings: Settings | None = None, provider_factory=None, start_wo
         ids = []
         for lang in langs:
             job = store.enqueue("manual", b.get("title") or Path(path).stem, path, lang,
-                                b.get("series") or slug(Path(path).parent.parent.name))
+                                b.get("series") or _folder_key(Path(path)))
             if job:
                 ids.append(job.id)
         worker.wake()
@@ -248,9 +260,23 @@ def create_app(settings: Settings | None = None, provider_factory=None, start_wo
             raise HTTPException(409, what)
         return {"cancelled": job_id, "detail": what}
 
+    @app.post("/api/ask/{token}/{choice}")
+    def answer(request: Request, token: str, choice: str):
+        """The buttons of a "translate anyway?" notification. The one-time token is the permission."""
+        who = client_id(request)
+        if throttle.locked(who):
+            raise HTTPException(429, "too many failed attempts; try again later")
+        if choice not in ("translate", "skip"):
+            raise HTTPException(404)
+        job = store.asked(token)
+        if not job:
+            throttle.fail(who)
+            raise HTTPException(410, "already answered, or no longer waiting")
+        return {"answered": worker.answer(job.id, choice == "translate"), "choice": choice}
+
     @app.get("/api/jobs")
     def jobs(limit: int = 50):
-        return [vars(j) for j in store.list(limit)]
+        return [j.public() for j in store.list(limit)]
 
     @app.get("/health")
     def health():

@@ -57,7 +57,7 @@ def radarr_movies(a: Arr) -> list[dict]:
         f = m.get("movieFile") or {}
         if not f.get("path"):
             continue
-        out.append({"id": m["id"], "title": m["title"], "year": m.get("year"), "path": f["path"], "size": f.get("size", 0)})
+        out.append({"id": m["id"], "title": m["title"], "year": m.get("year"), "overview": m.get("overview") or "", "path": f["path"], "size": f.get("size", 0)})
     return sorted(out, key=lambda x: x["title"].lower())
 
 

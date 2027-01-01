@@ -11,7 +11,9 @@ from dataclasses import dataclass
 # model: (input, output, cache_read)
 PRICES = {
     "claude-fable-5-2": (8.00, 40.00, 0.20),
+    "claude-opus-5-6": (4.00, 20.00, 0.20),
     "claude-opus-5-5": (4.00, 20.00, 0.20),
+    "claude-sonnet-5-6": (2.00, 10.00, 0.10),
     "claude-sonnet-5-5": (2.00, 10.00, 0.10),
     "claude-haiku-5-5": (0.10, 0.50, 0.01),
 }
@@ -28,6 +30,10 @@ class Usage:
         return Usage(self.input_tokens + o.input_tokens, self.output_tokens + o.output_tokens,
                      self.cache_write_tokens + o.cache_write_tokens, self.cache_read_tokens + o.cache_read_tokens)
 
+
+# A model with no known price is counted at this rate, never as free: otherwise the monthly cap
+# would not stop it.
+FALLBACK = (4.00, 20.00, 0.20)
 
 # user-priced models (OpenAI-compatible endpoints, local models at 0)
 CUSTOM_PRICES: dict[str, tuple[float, float, float]] = {}
@@ -52,8 +58,15 @@ def price(model: str) -> tuple[float, float, float] | None:
 
 def cost(model: str, u: Usage, batch: bool = False) -> float | None:
     p = price(model)
-    if p is None:
-        return None
+    return None if p is None else _total(p, u, batch)
+
+
+def charge(model: str, u: Usage, batch: bool = False) -> float:
+    """What to put on the ledger: the cost, or an estimate when the model's price isn't known."""
+    return _total(price(model) or FALLBACK, u, batch)
+
+
+def _total(p: tuple[float, float, float], u: Usage, batch: bool) -> float:
     inp, out, cread = p
     total = (u.input_tokens * inp + u.cache_write_tokens * inp * 1.25
              + u.cache_read_tokens * cread + u.output_tokens * out) / 1_000_000

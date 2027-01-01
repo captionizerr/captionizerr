@@ -15,6 +15,7 @@ import logging
 import json
 import random
 import re
+import secrets
 import subprocess
 import threading
 import time
@@ -24,14 +25,13 @@ from pathlib import Path
 
 from . import bible, cancel, cues as cuesmod
 from . import langs, maintenance, media, reuse, speechsync, unwritten
-from .arr import Arr, radarr_id_for_path, sonarr_ids_for_path
+from .arr import Arr, radarr_id_for_path, radarr_movies, sonarr_ids_for_path
 from .bazarr import Bazarr
 from .config import Settings
 from .jellyfin import refresh_all
 from .notify import ntfy
 from .pipeline import cues_to_send, first_request, translate
-from .pricing import cost as price_of
-from .pricing import price
+from .pricing import FALLBACK, charge, price
 from .profile import Profile
 from .providers.base import CreditError, ProviderResult
 from .prompt import context_block, episode_block, system_prompt
@@ -169,7 +169,7 @@ class Worker:
 
     def record_step(self, job: Job):
         """For translate(on_step=...): put each request's cost on the job as soon as it is answered."""
-        return lambda st: self.store.add_cost(job.id, price_of(st.model, st.usage, st.batch) or 0.0,
+        return lambda st: self.store.add_cost(job.id, charge(st.model, st.usage, st.batch),
                                               vars(st.usage), st.model)
 
     def batch_capable(self) -> bool:
@@ -185,13 +185,10 @@ class Worker:
         return self._batch_cap[1]
 
     def _loop(self):
-        last_month = month_now()
         while not self._stop.is_set():
-            if month_now() != last_month:          # new month: budget resets, resume paused jobs
-                last_month = month_now()
-                n = self.store.resume_paused()
-                if n:
-                    log.info("new month: resumed %d paused jobs", n)
+            n = self.store.resume_last_month()     # new month: budget resets, resume paused jobs
+            if n:
+                log.info("new month: resumed %d paused jobs", n)
             self.ticks()
             job = self.store.next_queued(include_batch=not self.batch_capable())
             if job is None:
@@ -268,6 +265,9 @@ class Worker:
                                                 "not translated (Settings → General). Start it by hand to translate anyway")
                 return None
             already = f"the video already has {job.lang.upper()} subtitles ({names})"
+            if s.existing_subs == "ask" and job.source in ("sonarr", "radarr") and not (job.redo or job.approved):
+                self.ask(job, already)
+                return None
         if not paid and (problem := check_writable(video)):      # before anything slow or paid
             store.finish(job.id, "failed", f"{problem}, then Retry. Nothing was translated")
             return None
@@ -340,6 +340,30 @@ class Worker:
         self.find_reuse(prep, job)
         return prep
 
+    def ask(self, job: Job, why: str) -> None:
+        """Existing subtitles may be fine or bad: the user decides, from the notification or the dashboard.
+        Nothing is read from the video or paid for until then."""
+        s, token = self.s, secrets.token_urlsafe(24)
+        if not self.store.ask(job.id, token, f"{why}. Translate anyway?"):
+            return
+        base = s.public_url.rstrip("/")
+        label = (lambda yes: {"action": "http", "label": "Translate" if yes else "Skip", "method": "POST", "clear": True,
+                              "url": f"{base}/api/ask/{token}/{'translate' if yes else 'skip'}"})
+        more = " The answer also counts for other episodes of this show that are waiting by then." if job.source == "sonarr" else ""
+        ntfy(s.ntfy_url, s.ntfy_topic, f"Translate {job.title}?",
+             f"{why[0].upper()}{why[1:]}.{more}\nSpent this month: ${self.store.spent():.2f} of ${s.monthly_cap_usd:.2f}.",
+             priority=4, tags=["question"], click=f"{base}/jobs/{job.id}" if base else None,
+             actions=[label(True), label(False)] if base else None)
+
+    def answer(self, job_id: int, yes: bool) -> int:
+        """The user's answer, for this job and the episodes that share its question. Returns the jobs answered."""
+        n = sum(self.store.answer(j.id, yes, "you chose to translate it" if yes else
+                                  "the video already has subtitles in this language; you chose not to translate it")
+                for j in self.store.same_question(job_id))
+        if n and yes:
+            self.wake()
+        return n
+
     def find_reuse(self, prep: Prepared, job: Job) -> None:
         """An upgrade left our old translation behind: carry it over if the dialogue matches."""
         try:
@@ -368,7 +392,7 @@ class Worker:
             n_ep = provider.count_tokens("", "", episode)
         except Exception:
             n_in = n_ep = int(len(episode) / 2.5)
-        p_in, p_out, _ = price(provider.model) or (4.0, 20.0, 0.2)
+        p_in, p_out, _ = price(provider.model) or FALLBACK
         return (n_in * 1.15 * p_in + n_ep * 0.85 * 1.1 * p_out) / 1_000_000
 
     def over_budget(self, job: Job, est: float, reserved: float = 0.0) -> bool:
@@ -425,6 +449,10 @@ class Worker:
                 return
             log.info("job %s: the source changed since the failed attempt; translating again", job.id)
             unwritten.drop(self.failed_dir, job.id)
+        answer = unwritten.load_answer(self.failed_dir, job.id)
+        if answer and (pin := self.pinned_source(job)):  # a paid batch answer whose last steps didn't finish
+            self.finish_answer(job, answer, provider, pin)
+            return
         prep = self.prepare(job, provider)
         if prep is None:
             return
@@ -535,10 +563,9 @@ class Worker:
             return
         unwritten.drop(self.failed_dir, job.id)
         state = "needs_review" if res.needs_review or prep.warning else "done"
-        cost = res.cost()
         used_model = res.steps[0].model if res.steps else ""
-        unpriced = cost is None
-        cost = cost or 0.0
+        unpriced = res.cost() is None
+        cost = sum(charge(st.model, st.usage, st.batch) for st in res.steps)
         via = " via Batch" if any(st.batch for st in res.steps) else ""
         if prep.reuse:
             via += (f"; re-timed from the previous release: {len(prep.reuse.translations)} lines reused "
@@ -553,8 +580,8 @@ class Worker:
         elif prep.note:
             detail += f"; {prep.note}"
         if unpriced:   # never pretend it was free: say so where the owner will see it
-            detail += f"; cost unknown: no price for {used_model} (set it in Settings → AI provider)"
-            log.warning("job %s: no price known for %s; cost recorded as $0", job.id, used_model)
+            detail += f"; cost unknown: no price for {used_model}, so it is counted at ${FALLBACK[0]:g}/${FALLBACK[1]:g} per 1M tokens (set it in Settings → AI provider)"
+            log.warning("job %s: no price known for %s; cost estimated", job.id, used_model)
         reuse.keep(s.data_dir / "kept", out)
         try:
             reuse.store_source(s.data_dir / "sources", out, prep.source.path, prep.source.lang)
@@ -599,7 +626,7 @@ class Worker:
             existing = target_path(prep.video, job.lang, doc.fmt, True)
             out = (replace_own(existing, text, self.s.history_dir) if job.redo and existing.exists()
                    else write_next_to(prep.video, job.lang, doc.fmt, text, forced=True))
-            c = res.cost() or 0.0
+            c = sum(charge(st.model, st.usage, st.batch) for st in res.steps)
             self.store.record("forced", f"{job.title}: forced track", job.video_path, job.lang, job.series_key,
                               f"{len(res.translations)} lines → {out.name}", c, vars(res.usage),
                               res.steps[0].model if res.steps else "")
@@ -609,7 +636,7 @@ class Worker:
             if not paid:
                 return 0.0
             used = sum((st.usage for st in paid[1:]), paid[0].usage)
-            c = sum(price_of(st.model, st.usage) or 0.0 for st in paid)
+            c = sum(charge(st.model, st.usage) for st in paid)
             self.store.record("forced", f"{job.title}: forced track", job.video_path, job.lang, job.series_key,
                               f"not finished: {type(e).__name__}: {e}", c, vars(used), paid[0].model)
             return c
@@ -631,8 +658,8 @@ class Worker:
             with self.working_on(job):
                 try:
                     cancel.check()
-                    if unwritten.load(self.failed_dir, job.id):
-                        self.store.to_live(job.id, "already translated; only the file is still to be written")
+                    if unwritten.load(self.failed_dir, job.id) or unwritten.load_answer(self.failed_dir, job.id):
+                        self.store.to_live(job.id, "already translated; only the last steps are still to be done")
                         self.wake()
                         continue
                     prep = self.prepare(job, provider)
@@ -703,7 +730,7 @@ class Worker:
             for job_id in settling.get(bid, []):                 # cancelled, but this part was finished: charged
                 r = results.get(str(job_id))
                 if self.store.settled(bid, job_id) and isinstance(r, ProviderResult):
-                    self.store.add_cost(job_id, price_of(r.model, r.usage, True) or 0.0, vars(r.usage), r.model)
+                    self.store.add_cost(job_id, charge(r.model, r.usage, True), vars(r.usage), r.model)
             for job in jobs:
                 self.finish_batched(job, results.get(str(job.id)), provider)
 
@@ -716,20 +743,30 @@ class Worker:
             store.to_live(job.id, f"batch: {result or 'no result'}; retrying live")
             self.wake()
             return
-        store.add_cost(job.id, price_of(result.model, result.usage, True) or 0.0, vars(result.usage), result.model)
+        store.add_cost(job.id, charge(result.model, result.usage, True), vars(result.usage), result.model)
+        try:
+            unwritten.save_answer(self.failed_dir, job.id, result)
+        except OSError as e:                             # a safety net only: carry on without it
+            log.warning("job %s: batch answer not kept: %s", job.id, e)
         with self.working_on(job):
             try:
                 cancel.check()
-                prep = self.prepare(job, provider, paid=True, pinned=self.pinned_source(job))
-                if prep is None:
-                    return
-                res = translate(prep.doc, prep.profile, provider, series_context=prep.context, title=job.title,
-                                log=lambda m: log.info("job %s %s", job.id, m.strip()), first=result,
-                                on_step=self.record_step(job))
-                self.finalize(job, prep, res)
+                self.finish_answer(job, result, provider, self.pinned_source(job))
+            except CreditError as e:
+                self.pause_for_credit(job, e)
             except Exception as e:
                 log.exception("batch job %s failed", job.id)
                 store.finish(job.id, "failed", f"{type(e).__name__}: {e}")
+
+    def finish_answer(self, job: Job, result: ProviderResult, provider, pin: "media.Source | None"):
+        """From a batch's (already charged) main answer to the subtitle file."""
+        prep = self.prepare(job, provider, paid=True, pinned=pin)
+        if prep is None:
+            return
+        res = translate(prep.doc, prep.profile, provider, series_context=prep.context, title=job.title,
+                        log=lambda m: log.info("job %s %s", job.id, m.strip()), first=result,
+                        on_step=self.record_step(job))
+        self.finalize(job, prep, res)
 
     # ------------------------------------------------------------ Bazarr fallback
     def may_transcribe(self, job: Job) -> bool:
@@ -828,6 +865,11 @@ class Worker:
 
     def check_waiting(self):
         s = self.s
+        for job in self.store.waiting_answers():          # replaced or deleted meanwhile: the question is void
+            video = s.map_path(job.video_path)
+            if not video.is_file() and any(Path(r).is_dir() and any(Path(r).iterdir()) for r in s.library_roots
+                                           if video.is_relative_to(r)):
+                self.store.answer(job.id, False, "the video was replaced or deleted before you answered")
         for job in self.store.waiting():
             if job.detail.startswith(BUSY_PREFIX):        # retried by time, not by a new subtitle file
                 if time.time() - job.updated >= BUSY_RETRY_S:
@@ -871,7 +913,16 @@ class Worker:
             return None
         title = (store.series(job.series_key) or {}).get("title") or job.title.rsplit(" S", 1)[0]
         overview = ""
-        if s.sonarr_url and s.sonarr_key:
+        episode = bool(re.search(r"[Ss]\d{1,2}[Ee]\d{1,3}", job.title + Path(job.video_path).name))
+        if not episode and s.radarr_url and s.radarr_key:
+            try:
+                for x in radarr_movies(Arr(s.radarr_url, s.radarr_key)):
+                    if x["path"] == job.video_path:
+                        overview = x["overview"]
+                        break
+            except Exception as e:
+                log.warning("notes: Radarr lookup failed: %s", e)
+        elif episode and s.sonarr_url and s.sonarr_key:
             try:
                 from .arr import sonarr_series
                 from .hooks import slug
@@ -894,11 +945,11 @@ class Worker:
         if f.exists():                                   # someone wrote notes meanwhile: theirs win
             return f.read_text(encoding="utf-8")
         f.write_text(text.strip() + "\n", encoding="utf-8")
-        kind = "series notes" if re.search(r"[Ss]\d{1,2}[Ee]\d{1,3}", job.title + Path(job.video_path).name) else "film notes"
+        kind = "series notes" if episode else "film notes"
         store.record("notes", f"{title}: {kind} drafted", job.video_path, job.lang, job.series_key,
-                     (f"auto-generated from the overview and this {'episode' if kind == 'series notes' else 'film'}; "
+                     (f"auto-generated from {'the overview and ' if overview else ''}this {'episode' if kind == 'series notes' else 'film'}; "
                      f"edit them on the {'series' if kind == 'series notes' else 'film'} page"),
-                     price_of(res.model, res.usage) or 0.0, vars(res.usage), res.model)
+                     charge(res.model, res.usage), vars(res.usage), res.model)
         return text
 
     def notify_done(self, job: Job, doc, res, state: str, cost: float):

@@ -11,9 +11,10 @@
       <label class="f check"><input type="checkbox" name="any_source" value="1" {{ 'checked' if v.any_source }}>
         <span>Otherwise use any other language<span class="h">If none of the above exists, translate from whatever text subtitle the file has.</span></span></label>
       <label class="f">Videos that already have subtitles in that language <select name="existing_subs">
-        <option value="translate" {{ 'selected' if v.existing_subs != 'skip' }}>Translate anyway</option>
+        <option value="translate" {{ 'selected' if v.existing_subs not in ('skip', 'ask') }}>Translate anyway</option>
+        <option value="ask" {{ 'selected' if v.existing_subs == 'ask' }}>Ask me on import</option>
         <option value="skip" {{ 'selected' if v.existing_subs == 'skip' }}>Skip them on import</option></select>
-        <span class="h">Some releases (often Blu-ray remuxes) already carry full subtitles in your language. Skipping saves the cost; you can still translate such a video by hand. Either way the job notes which tracks it found.</span></label>
+        <span class="h">Some releases (often Blu-ray remuxes) already carry full subtitles in your language. <b>Ask me</b> sends a notification with Translate and Skip buttons (ntfy and the public address must be set; the phone must reach that address) and waits; you can also answer on the dashboard. Skipping saves the cost; you can still translate such a video by hand. Either way the job notes which tracks it found.</span></label>
     </div>
   </section>
   <section class="card">

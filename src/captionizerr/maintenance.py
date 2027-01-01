@@ -247,12 +247,13 @@ def known_keys(s) -> set[str]:
     """Series keys of everything Sonarr and Radarr still have. Raises ArrError when a configured
     one can't be reached, so a down Sonarr never makes all notes look stale."""
     from .arr import Arr
-    from .hooks import slug
+    from .hooks import film_key, slug
     keys: set[str] = set()
     for url, key, path in ((s.sonarr_url, s.sonarr_key, "/series"), (s.radarr_url, s.radarr_key, "/movie")):
         a = Arr(url, key)
         if a.configured:
-            keys |= {slug(x.get("title") or "") for x in a.get(path)}
+            keys |= {film_key(x.get("title") or "", x.get("year")) if path == "/movie" else slug(x.get("title") or "")
+                     for x in a.get(path)}
     return keys
 
 

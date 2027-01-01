@@ -147,7 +147,7 @@ def register_settings(app: FastAPI, render, redirect, same_origin) -> None:
                 vals["any_source"] = bool(f.get("any_source"))
             if "existing_subs" in f:
                 v = str(f.get("existing_subs") or "translate")
-                vals["existing_subs"] = v if v in ("translate", "skip") else "translate"
+                vals["existing_subs"] = v if v in ("translate", "ask", "skip") else "translate"
             if "tone" in f:
                 tone, songs = str(f.get("tone")), str(f.get("songs"))
                 if tone not in TONE_RULES or songs not in SONG_RULES:

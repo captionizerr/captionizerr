@@ -13,7 +13,9 @@ from pathlib import Path
 from . import cues as cuesmod
 from .media import Source
 from .pipeline import Result
+from .pricing import Usage
 from .profile import Profile
+from .providers.base import ProviderResult
 from .validate import check, casing_metrics
 
 
@@ -62,6 +64,25 @@ def load(folder: Path, job_id: int) -> Kept | None:
         return None
 
 
+def save_answer(folder: Path, job_id: int, r: ProviderResult) -> None:
+    """A batch's answer, kept from the moment it arrives until its subtitle is written: if the small
+    live requests after it fail, or the service restarts, the paid part isn't bought again."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f"{job_id}.batch.tmp"
+    tmp.write_text(json.dumps({"text": r.text, "usage": vars(r.usage), "model": r.model, "stop_reason": r.stop_reason},
+                              ensure_ascii=False), encoding="utf-8")
+    tmp.replace(folder / f"{job_id}.batch")
+
+
+def load_answer(folder: Path, job_id: int) -> ProviderResult | None:
+    try:
+        d = json.loads((Path(folder) / f"{job_id}.batch").read_text(encoding="utf-8"))
+        return ProviderResult(d["text"], Usage(**d["usage"]), d["model"], d["stop_reason"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 def drop(folder: Path, job_id: int) -> None:
-    for ext in ("json", "srt", "ass"):
+    for ext in ("json", "srt", "ass", "batch"):
         (Path(folder) / f"{job_id}.{ext}").unlink(missing_ok=True)

@@ -155,6 +155,9 @@ stateDiagram-v2
     running --> no_source
     running --> waiting_source: asked Bazarr / source cut short / video busy
     waiting_source --> queued: subtitle arrived / 30 min later / 3 h passed
+    running --> waiting_answer: already has subtitles, setting Ask
+    waiting_answer --> queued: Translate
+    waiting_answer --> skipped: Skip / video gone
     running --> paused_budget
     paused_budget --> queued: cap raised / new month / AI credit topped up
     queued --> batched: backlog (Batch API)
@@ -167,6 +170,7 @@ stateDiagram-v2
     batched --> cancelled: Cancel
     waiting_source --> cancelled: Cancel
     paused_budget --> cancelled: Cancel
+    waiting_answer --> cancelled: Cancel
     cancelled --> queued: Retry
 ```
 
@@ -174,9 +178,11 @@ stateDiagram-v2
 
 **Cancel** is final at once, so a restart can't bring the job back. A running job stops at its next step: ffmpeg is killed, no new model request starts, and nothing is written. A request the model is already answering can't be taken back, so its cost is recorded. Once the subtitle file is being written it is too late to cancel. In a batch, single requests can't be cancelled: the whole batch is, when no other job needs it. Until the batch ends, the job's estimate stays reserved against the budget; then what was really charged is added to the job.
 
-**Nothing paid is lost.** Before the first model request (and before a batch is sent) the job creates and removes a temp file next to the video, so an unwritable folder costs nothing. If the write still fails at the end, the translation is kept in `config/failed/` and **Retry** writes it for free. Each request's cost is put on the job as soon as it is answered, so failed, cancelled and interrupted jobs count against the cap too.
+**Nothing paid is lost.** Before the first model request (and before a batch is sent) the job creates and removes a temp file next to the video, so an unwritable folder costs nothing. If the write still fails at the end, the translation is kept in `config/failed/` and **Retry** writes it for free. Each request's cost is put on the job as soon as it is answered, so failed, cancelled and interrupted jobs count against the cap too. A batch's answer is kept the same way until its subtitle is written, so running out of credit or a restart during the last fixes doesn't buy it twice.
 
-"In progress" on the dashboard covers queued, running, batched and waiting for a source. "Needs attention" covers needs review, failed, no source and paused.
+"In progress" on the dashboard covers queued, running, batched and waiting for a source. "Needs attention" covers needs review, failed, no source, paused and questions waiting for an answer.
+
+**Ask me on import.** When a video already has full subtitles in the target language and the setting is *Ask me*, the job stops before reading or paying for anything and sends one ntfy notification with **Translate** and **Skip** buttons. The buttons POST to `/api/ask/<token>/translate|skip` at `PUBLIC_URL`; the random token is valid once and is the only permission needed, so they work with the login on. Episodes of one show that are waiting together share one question. Nothing is decided by silence: the job waits until you answer, start the title by hand, cancel it, or the video is replaced or deleted.
 
 ## Backlog at half price
 

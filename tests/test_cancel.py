@@ -264,11 +264,11 @@ def test_turning_automatic_off_offers_to_cancel_the_open_import(tmp_path, monkey
     app, store, w = service(tmp_path, radarr_url="http://r", radarr_key="k")
     monkeypatch.setattr(Arr, "get", lambda self, path, **k: {"id": 7, "title": "Northwind", "year": 2020})
     c = TestClient(app)
-    auto = store.enqueue("radarr", "Northwind (2020)", "/x/n.mkv", "ru", "northwind")
-    hand = store.enqueue("manual", "Northwind (2020)", "/x/n.mkv", "de", "northwind")
+    auto = store.enqueue("radarr", "Northwind (2020)", "/x/n.mkv", "ru", "northwind-2020")
+    hand = store.enqueue("manual", "Northwind (2020)", "/x/n.mkv", "de", "northwind-2020")
     assert "/library/cancel-imports" not in c.get("/library/film/7").text
     page = c.post("/library/film/7/settings", data={"title": "Northwind"}, headers=SAME).text
     assert "/library/cancel-imports" in page and "1 job started" in page
-    page = c.post("/library/cancel-imports", data={"key": "northwind", "back": "/library/film/7"}, headers=SAME).text
+    page = c.post("/library/cancel-imports", data={"key": "northwind-2020", "back": "/library/film/7"}, headers=SAME).text
     assert "Cancelled 1 job(s)." in page and "/library/cancel-imports" not in page
     assert store.get(auto.id).state == "cancelled" and store.get(hand.id).state == "queued"

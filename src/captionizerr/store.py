@@ -54,13 +54,13 @@ CREATE TABLE IF NOT EXISTS series (
 );
 """
 
-STATES = ("queued", "running", "batched", "waiting_source", "done", "needs_review", "failed", "paused_budget",
+STATES = ("queued", "running", "batched", "waiting_source", "waiting_answer", "done", "needs_review", "failed", "paused_budget",
           "skipped", "no_source", "cancelled")
-ACTIVE = ("queued", "running", "paused_budget", "batched", "waiting_source")
+ACTIVE = ("queued", "running", "paused_budget", "batched", "waiting_source", "waiting_answer")
 # columns added after M1; created on start if missing
 MIGRATIONS = {"mode": "TEXT DEFAULT 'live'", "batch_id": "TEXT DEFAULT ''", "wait_since": "REAL DEFAULT 0",
               "est_usd": "REAL DEFAULT 0", "model": "TEXT DEFAULT ''", "redo": "INTEGER DEFAULT 0",
-              "source_pin": "TEXT DEFAULT ''"}
+              "source_pin": "TEXT DEFAULT ''", "ask_token": "TEXT DEFAULT ''", "approved": "INTEGER DEFAULT 0"}
 
 
 # job outcomes that someone may want to act on
@@ -94,6 +94,12 @@ class Job:
     model: str = ""              # the model that did the work (per-model cost averages)
     redo: int = 0                # 1: replace our existing translation (old one goes to editor history)
     source_pin: str = ""         # JSON {path, lang, origin}: the source a submitted batch was built from
+    ask_token: str = ""          # waiting_answer: lets the notification's buttons answer without a login
+    approved: int = 0            # 1: the user said yes, translate although subtitles in this language exist
+
+    def public(self) -> dict:
+        """For the JSON API: everything but the answer token."""
+        return {k: v for k, v in vars(self).items() if k != "ask_token"}
 
 
 class Store:
@@ -164,9 +170,12 @@ class Store:
     def enqueue(self, source: str, title: str, video_path: str, lang: str, series_key: str | None,
                 mode: str = "live", redo: bool = False) -> Job | None:
         """Add a job unless the same video+language is already active. Returns the new job or None."""
-        dup = self._q(f"SELECT id FROM jobs WHERE video_path=? AND lang=? AND state IN ({','.join('?' * len(ACTIVE))})",
+        dup = self._q(f"SELECT id, state FROM jobs WHERE video_path=? AND lang=? AND state IN ({','.join('?' * len(ACTIVE))})",
                       (video_path, lang, *ACTIVE)).fetchone()
         if dup:
+            if source == "manual" and dup["state"] == "waiting_answer":      # starting it by hand is a yes
+                self.answer(dup["id"], True, "you started it by hand")
+                return self.get(dup["id"])
             return None
         now = time.time()
         cur = self._q("INSERT INTO jobs (created, updated, source, title, series_key, video_path, lang, state, mode, redo) "
@@ -308,6 +317,54 @@ class Store:
     def waiting(self) -> list[Job]:
         return [Job(**dict(r)) for r in self._q("SELECT * FROM jobs WHERE state='waiting_source' ORDER BY id").fetchall()]
 
+    # ---- asking the user
+    def ask(self, job_id: int, token: str, detail: str) -> bool:
+        """Park a job until the user answers. True when a notification is due: episodes of one show
+        that are waiting together share one question."""
+        if not self._q("UPDATE jobs SET state='waiting_answer', ask_token=?, detail=?, updated=? WHERE id=? "
+                       "AND state<>'cancelled'", (token, detail[:2000], time.time(), job_id)).rowcount:
+            return False
+        self._log(job_id, "waiting_answer", detail)
+        return len(self.same_question(job_id)) == 1
+
+    def same_question(self, job_id: int) -> list[Job]:
+        j = self.get(job_id)
+        if not j or j.state != "waiting_answer":
+            return []
+        if j.source != "sonarr" or not j.series_key:
+            return [j]
+        return [Job(**dict(r)) for r in self._q(
+            "SELECT * FROM jobs WHERE state='waiting_answer' AND source='sonarr' AND series_key=? AND lang=? ORDER BY id",
+            (j.series_key, j.lang)).fetchall()]
+
+    def asked(self, token: str) -> Job | None:
+        if not token:
+            return None
+        r = self._q("SELECT * FROM jobs WHERE ask_token=? AND state='waiting_answer'", (token,)).fetchone()
+        return Job(**dict(r)) if r else None
+
+    def waiting_answers(self) -> list[Job]:
+        return [Job(**dict(r)) for r in self._q("SELECT * FROM jobs WHERE state='waiting_answer' ORDER BY id").fetchall()]
+
+    def answer(self, job_id: int, yes: bool, detail: str) -> bool:
+        ok = self._q("UPDATE jobs SET state=?, approved=?, ask_token='', detail=?, updated=? WHERE id=? "
+                     "AND state='waiting_answer'", ("queued" if yes else "skipped", int(yes), detail[:2000], time.time(),
+                                                    job_id)).rowcount == 1
+        if ok:
+            self._log(job_id, "queued" if yes else "skipped", detail)
+        return ok
+
+    # ---- film keys (see filmkeys.py)
+    def film_jobs(self) -> list[tuple[str, str, str]]:
+        return [tuple(r) for r in self._q("SELECT video_path, title, series_key FROM jobs WHERE source IN ('radarr','manual') "
+                                          "AND series_key<>'' AND video_path<>'' ORDER BY id").fetchall()]
+
+    def rekey(self, video_path: str, old: str, new: str) -> None:
+        self._q("UPDATE jobs SET series_key=? WHERE video_path=? AND series_key=?", (new, video_path, old))
+
+    def key_in_use(self, key: str) -> bool:
+        return self._q("SELECT 1 FROM jobs WHERE series_key=? LIMIT 1", (key,)).fetchone() is not None
+
     # ---- shared on OpenSubtitles
     def record_share(self, path: str, url: str, already: bool) -> None:
         self._q("INSERT INTO shares (path, url, at, already) VALUES (?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
@@ -403,6 +460,13 @@ class Store:
 
     def resume_paused(self) -> int:
         return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='paused_budget'", (time.time(),)).rowcount
+
+    def resume_last_month(self) -> int:
+        """Jobs paused in an earlier month (UTC, like the budget). Works from the job's own date, so it
+        doesn't matter whether the service was running when the month changed."""
+        start = datetime.now(timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+        return self._q("UPDATE jobs SET state='queued', updated=? WHERE state='paused_budget' AND updated<?",
+                       (time.time(), start)).rowcount
 
     def resume_prefixed(self, prefix: str, older_than: float) -> int:
         """Requeue paused jobs whose detail starts with `prefix` and that have rested `older_than` seconds."""

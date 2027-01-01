@@ -23,13 +23,13 @@ from fastapi.templating import Jinja2Templates
 
 from .. import __version__
 from ..arr import Arr, ArrError, radarr_movies, sonarr_episodes, sonarr_series
-from ..hooks import slug, valid_key
+from ..hooks import film_key, slug, valid_key
 from ..pricing import PRICES
 from ..profile import LANG_NAMES, TONE_RULES
 from ..store import month_now
-from .. import bible, cues as cuesmod, editor, media, reuse
+from .. import bible, cues as cuesmod, editor, filmkeys, media, reuse
 from ..jellyfin import refresh_all
-from ..pricing import cost as price_of
+from ..pricing import charge
 from ..writer import WriteRefused, replace_own, target_path
 
 log = logging.getLogger("captionizerr.web")
@@ -110,6 +110,8 @@ def file_marks(jobs) -> tuple[list[tuple[str, str]], int | None]:
     if last is not None:
         if last.state in ("queued", "running", "batched", "waiting_source"):
             marks.append(("in progress", "running"))
+        elif last.state == "waiting_answer":
+            marks.append(("waiting for your answer", "waiting_answer"))
         elif last.state == "needs_review":
             marks.append(("needs review", "needs_review"))
         elif last.state in ("failed", "no_source"):
@@ -164,7 +166,7 @@ def gone_videos(paths, roots) -> set[str]:
         if root and root_ok(root) and not os.path.exists(p):
             gone.add(p)
     return gone
-STATE_LABEL = {"queued": "Queued", "running": "Running", "batched": "In batch", "waiting_source": "Waiting for source", "done": "Done", "needs_review": "Needs review",
+STATE_LABEL = {"queued": "Queued", "running": "Running", "batched": "In batch", "waiting_source": "Waiting for source", "waiting_answer": "Your answer needed", "done": "Done", "needs_review": "Needs review",
                "failed": "Failed", "paused_budget": "Paused (budget)", "skipped": "Skipped", "no_source": "No source",
                "cancelled": "Cancelled"}
 # calibrated output/input ratio and default sizes, for the per-episode price hint on the providers page
@@ -241,7 +243,7 @@ def register(app: FastAPI) -> None:
             return RedirectResponse("/setup", 307)
         all_jobs = store.list(300)
         side = ("edit", "notes", "forced", "sync")
-        groups = {"attention": ("needs_review", "failed", "no_source", "paused_budget"),
+        groups = {"attention": ("waiting_answer", "needs_review", "failed", "no_source", "paused_budget"),
                   "active": ("queued", "running", "batched", "waiting_source"), "done": ("done", "skipped", "cancelled")}
         view = state if state in (*groups, "other") or state in STATES else ""
         if view == "other":
@@ -308,6 +310,16 @@ def register(app: FastAPI) -> None:
         ok, what = app.state.worker.cancel(job_id)
         return _redirect(f"/jobs/{job_id}", f"Job {job_id}: {what}.", "ok" if ok else "warn")
 
+    @app.post("/jobs/{job_id}/answer")
+    def job_answer(request: Request, job_id: int, choice: str = Form(...), back: str = Form("/")):
+        """"Translate anyway?" for a video that already has subtitles in the language."""
+        _same_origin(request)
+        n = app.state.worker.answer(job_id, choice == "translate")
+        if not n:
+            return _redirect(local_path(back), "Already answered.", "warn")
+        what = "queued for translation" if choice == "translate" else "skipped"
+        return _redirect(local_path(back), f"{n} job{'s' if n != 1 else ''} {what}.")
+
     @app.post("/library/cancel-imports")
     def cancel_imports(request: Request, key: str = Form(...), back: str = Form("/")):
         """Cancel one title's unfinished jobs that an import started (offered when automatic is off)."""
@@ -367,7 +379,7 @@ def register(app: FastAPI) -> None:
         try:
             movies = radarr_movies(radarr())
             for m in movies:
-                m["key"] = slug(m["title"])
+                m["key"] = filmkeys.adopt(s, store, m["title"], m["year"])
                 m["status"] = status_for(m["path"], langs_for(m["key"]))
         except ArrError as e:
             err.append(f"Radarr: {e}")
@@ -493,7 +505,7 @@ def register(app: FastAPI) -> None:
                                              (langs_for(key) or ["en"])[0], doc.cues)
         except Exception as e:
             return _redirect(f"/library/series/{series_id}", f"Generation failed: {type(e).__name__}: {str(e)[:160]}", "warn")
-        c = price_of(res.model, res.usage) or 0.0
+        c = charge(res.model, res.usage)
         store.record("notes", f"{ser['title']}: series notes drafted", ep["path"], (langs_for(key) or ["en"])[0], key,
                      "generated from the series page", c, vars(res.usage), res.model)
         return series_view(request, series_id, proposed=text,
@@ -520,7 +532,7 @@ def register(app: FastAPI) -> None:
             text, res = bible.learn(app.state.worker.provider_factory(), notes, items)
         except Exception as e:
             return _redirect(f"/library/series/{series_id}", f"Failed: {type(e).__name__}: {str(e)[:160]}", "warn")
-        c = price_of(res.model, res.usage) or 0.0
+        c = charge(res.model, res.usage)
         store.record("notes", f"{ser['title']}: notes updated from {len(items)} correction(s)", "", (langs_for(key) or ["en"])[0],
                      key, "learned from editor corrections", c, vars(res.usage), res.model)
         return series_view(request, series_id, proposed=text,
@@ -530,11 +542,10 @@ def register(app: FastAPI) -> None:
     def series_save(request: Request, series_id: int, title: str = Form(...), enabled: str = Form(""),
                     langs: str = Form(""), tone: str = Form(""), context: str = Form("")):
         _same_origin(request)
-        return save_title_settings(f"/library/series/{series_id}", "Series", title, enabled, langs, tone, context)
+        return save_title_settings(f"/library/series/{series_id}", "Series", slug(title), title, enabled, langs, tone, context)
 
-    def save_title_settings(back: str, what: str, title: str, enabled: str, langs: str, tone: str, context: str):
-        """Per-title settings and notes: the same for a series and a film (keyed by the title's slug)."""
-        key = slug(title)
+    def save_title_settings(back: str, what: str, key: str, title: str, enabled: str, langs: str, tone: str, context: str):
+        """Per-title settings and notes: the same for a series and a film (a film's key has its year)."""
         lang_list = [x for x in langs.replace(" ", "").split(",") if x]
         bad = [x for x in lang_list if not x.isalpha() or len(x) not in (2, 3)]
         if bad:
@@ -571,7 +582,7 @@ def register(app: FastAPI) -> None:
             m = radarr_movie(movie_id)
         except ArrError as e:
             return _redirect("/library", f"Radarr: {e}", "warn")
-        key = slug(m["title"])
+        key = filmkeys.adopt(s, store, m["title"], m["year"])
         langs = langs_for(key)
         status = status_for(m["path"], langs) if m["path"] else {l: False for l in langs}
         per_lang = []
@@ -596,7 +607,11 @@ def register(app: FastAPI) -> None:
     def film_save(request: Request, movie_id: int, title: str = Form(...), enabled: str = Form(""),
                   langs: str = Form(""), tone: str = Form(""), context: str = Form("")):
         _same_origin(request)
-        return save_title_settings(f"/library/film/{movie_id}", "Film", title, enabled, langs, tone, context)
+        try:
+            m = radarr_movie(movie_id)
+        except ArrError as e:
+            return _redirect(f"/library/film/{movie_id}", f"Not saved. Radarr: {e}", "warn")
+        return save_title_settings(f"/library/film/{movie_id}", "Film", film_key(m["title"], m["year"]), title, enabled, langs, tone, context)
 
     @app.post("/library/film/{movie_id}/notes")
     def film_notes(request: Request, movie_id: int):
@@ -613,13 +628,13 @@ def register(app: FastAPI) -> None:
                if local and s.in_library(local) and local.is_file() else None)
         if not src:
             return _redirect(f"/library/film/{movie_id}", "No text subtitle in the film to learn from.", "warn")
-        key = slug(m["title"])
+        key = film_key(m["title"], m["year"])
         try:
             text, res = bible.generate_notes(app.state.worker.provider_factory(), m["title"], m["overview"],
                                              (langs_for(key) or ["en"])[0], cuesmod.load(src.path).cues)
         except Exception as e:
             return _redirect(f"/library/film/{movie_id}", f"Generation failed: {type(e).__name__}: {str(e)[:160]}", "warn")
-        c = price_of(res.model, res.usage) or 0.0
+        c = charge(res.model, res.usage)
         store.record("notes", f"{m['title']}: film notes drafted", m["path"], (langs_for(key) or ["en"])[0], key,
                      "generated from the film page", c, vars(res.usage), res.model)
         return film_view(request, movie_id, proposed=text,
@@ -853,7 +868,7 @@ def register(app: FastAPI) -> None:
             text, usage = editor.retranslate(prov, profile, app.state.worker.context_for(key), rows, row_id, instruction)
         except Exception as e:
             return JSONResponse({"error": f"{type(e).__name__}: {str(e)[:200]}"}, 502)
-        c = price_of(prov.model, usage) or 0.0          # the model that did the work, not the Anthropic setting
+        c = charge(prov.model, usage)          # the model that did the work, not the Anthropic setting
         store.record("edit", f"{short_title(target.name)}: line {row_id} re-translated", str(b["path"]), str(b["lang"]), key,
                      instruction or "re-translate", c, vars(usage), prov.model)
         r = next(r for r in rows if r.id == row_id)

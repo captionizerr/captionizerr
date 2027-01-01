@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Ask before translating a video that already has subtitles in your language:** Settings → General → *Ask me on import* (`EXISTING_SUBS=ask`). You get an ntfy notification with **Translate** and **Skip** buttons; the same buttons are on the dashboard and the job page. Nothing is read or paid for until you answer. Episodes of one show that are waiting together share one question. The buttons need a public address that your phone can reach.
+- **Models without a known price are no longer counted as free:** their cost is estimated at $4/$20 per 1M tokens, so the monthly cap still stops them, and the job says so. Claude Opus 5.6 and Sonnet 5.6 are in the price list.
+- **Paused jobs resume in a new month** even if the service was not running when the month changed.
+- **A batch answer is never bought twice:** it is kept until its subtitle is written. Running out of AI credit during the last fixes pauses the job instead of failing it, and it continues from the kept answer.
+- **Film notes use the film's description from Radarr** (before, only series had one).
+- **Films with the same title no longer share notes and settings:** the key of a film now includes its year, and titles in non-Latin scripts get their own key instead of all sharing `unknown`.
+- `/metrics` has the new state `waiting_answer`.
+- **Upgrade note:** nothing to set. At the first start, existing film notes, corrections and settings move to the new keys. If you have a series titled only in a non-Latin script, save its notes again on its page.
+
 ## 0.3.11 — 2026-12-29
 
 - **Cancel a job:** a **Cancel** button on the job page and in the dashboard list, and `POST /api/jobs/{id}/cancel`, for queued, waiting, paused, batched and running jobs. Reading a large video stops at once, no new AI request is started, and no subtitle file is written. A request the AI is already answering is still charged, and its cost is recorded. A cancelled job stays cancelled after a restart; **Retry** runs it again.

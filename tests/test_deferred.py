@@ -25,22 +25,22 @@ def _app(tmp_path, **kw):
 def test_film_page_translate_history_and_settings(tmp_path, monkeypatch):
     app = _app(tmp_path)
     st, c = app.state.store, TestClient(app)
-    film = tmp_path / "lib/Dune (2021)/Dune.2021.mkv"
+    film = tmp_path / "lib/Northwind (2021)/Northwind.2021.mkv"
     film.parent.mkdir(parents=True)
     film.write_bytes(b"x")
-    movie = {"id": 7, "title": "Dune", "year": 2021, "overview": "Spice.", "movieFile": {"path": str(film)}}
+    movie = {"id": 7, "title": "Northwind", "year": 2021, "overview": "A made-up plot.", "movieFile": {"path": str(film)}}
     monkeypatch.setattr(uimod.Arr, "get", lambda self, path, **kw: [movie] if path == "/movie" else [] if path == "/series" else movie)
     lib = c.get("/library").text
     assert 'href="/library/film/7"' in lib
     page = c.get("/library/film/7").text
-    assert "Dune" in page and ">Translate<" in page and "not yet" in page and "Film settings" in page
-    j = st.enqueue("radarr", "Dune (2021)", str(film), "ru", "dune"); st.finish(j.id, "needs_review", "900 cues from en (embedded); 4 flagged, 1 open", str(film)[:-4] + ".captionizerr.ru.srt", 0.5, {}, "m")
+    assert "Northwind" in page and ">Translate<" in page and "not yet" in page and "Film settings" in page
+    j = st.enqueue("radarr", "Northwind (2021)", str(film), "ru", "northwind-2021"); st.finish(j.id, "needs_review", "900 cues from en (embedded); 4 flagged, 1 open", str(film)[:-4] + ".captionizerr.ru.srt", 0.5, {}, "m")
     page = c.get("/library/film/7").text
     assert "needs review" in page and f'href="/jobs/{j.id}"' in page and "History" in page and "900 lines from the built-in English track" in page
-    r = c.post("/library/film/7/settings", data={"title": "Dune", "enabled": "1", "langs": "ru, de", "tone": "", "context": "# Dune\nPaul"}, headers=SAME)
-    assert "Film settings saved" in r.text and st.series("dune")["langs"] == ["ru", "de"]
-    assert (app.state.settings.context_dir / "dune.md").read_text().startswith("# Dune")
-    assert "Not a language code" in c.post("/library/film/7/settings", data={"title": "Dune", "langs": "r1"}, headers=SAME).text
+    r = c.post("/library/film/7/settings", data={"title": "Northwind", "enabled": "1", "langs": "ru, de", "tone": "", "context": "# Northwind\nAlex"}, headers=SAME)
+    assert "Film settings saved" in r.text and st.series("northwind-2021")["langs"] == ["ru", "de"]
+    assert (app.state.settings.context_dir / "northwind-2021.md").read_text().startswith("# Northwind")
+    assert "Not a language code" in c.post("/library/film/7/settings", data={"title": "Northwind", "langs": "r1"}, headers=SAME).text
 
 
 def test_series_page_marks_each_episode(tmp_path, monkeypatch):
@@ -104,19 +104,19 @@ def test_library_films_read_like_episodes_and_keep_their_own_settings(tmp_path, 
     st, c = app.state.store, TestClient(app)
     lib = tmp_path / "lib"
     films = []
-    for i, t in enumerate(("Dune", "Heat")):
+    for i, t in enumerate(("Northwind", "Southgate")):
         f = lib / t / f"{t}.2021.mkv"
         f.parent.mkdir(parents=True)
         f.write_bytes(b"x")
         films.append({"id": i + 1, "title": t, "year": 2021, "movieFile": {"path": str(f)}})
-    (lib / "Dune" / "Dune.2021.captionizerr.ru.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nx\n", encoding="utf-8")
+    (lib / "Northwind" / "Northwind.2021.captionizerr.ru.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\nx\n", encoding="utf-8")
     monkeypatch.setattr(uimod.Arr, "get", lambda self, path, **kw: films if path == "/movie" else [])
-    st.save_series("heat", "Heat", True, ["ru", "de"], "")
+    st.save_series("southgate", "Southgate", True, ["ru", "de"], "")
     page = c.get("/library").text
     assert "not yet" not in page and "RU · Not translated" in page and "RU · Edit<" in page and page.count('name="path"') == 2
     assert "DE · Not translated" in page and "<th>Translation</th>" in page and "<th>ru</th>" not in page
     paths = [f["movieFile"]["path"] for f in films]
-    form = {"back": "/library", "path": paths[1], f"key:{paths[1]}": "heat", f"label:{paths[1]}": "Heat (2021)"}
+    form = {"back": "/library", "path": paths[1], f"key:{paths[1]}": "southgate", f"label:{paths[1]}": "Southgate (2021)"}
     c.post("/library/translate", data=form, headers=SAME)
     jobs = [j for j in st.list(10) if j.video_path == paths[1]]
-    assert sorted(j.lang for j in jobs) == ["de", "ru"] and all(j.series_key == "heat" for j in jobs)
+    assert sorted(j.lang for j in jobs) == ["de", "ru"] and all(j.series_key == "southgate" for j in jobs)

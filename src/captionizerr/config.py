@@ -70,7 +70,7 @@ class Settings:
     bazarr_key: str = field(default="", repr=False)
     bazarr_wait_hours: float = 3.0
     whisper_url: str = ""         # speech-to-text service (whisper-asr-webservice API) for syncing to speech
-    existing_subs: str = "translate"   # the video already has subtitles in the target language: translate | skip (imports)
+    existing_subs: str = "translate"   # the video already has subtitles in the target language: translate | ask | skip (imports)
     speech_sync: str = "auto"
     speech_source: bool = True    # with Whisper: make a subtitle from the audio when a video has none at all     # auto: downloaded subtitles + completed endings · all: also built-in tracks · off: only Re-sync
     # AI provider

@@ -5,6 +5,7 @@ our own sidecar subtitles; Test -> acknowledge. Everything else is ignored.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 
@@ -23,7 +24,18 @@ class Rename:
 
 
 def slug(name: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "unknown"
+    """File-name-safe key of a title. A title in another script (no a-z left) gets a short hash, so
+    that two such titles never share one key."""
+    low = name.lower()
+    key = re.sub(r"[^a-z0-9]+", "-", low).strip("-")
+    if not re.search(r"[a-z]", key) and any(c.isalpha() for c in low):
+        return f"{key}-{hashlib.sha1(low.encode()).hexdigest()[:10]}".lstrip("-")
+    return key or "unknown"
+
+
+def film_key(title: str, year=None) -> str:
+    """Films carry their year, so a remake or a series of the same name has its own notes and settings."""
+    return slug(f"{title} {year}" if year else title)
 
 
 _KEY = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -68,7 +80,7 @@ def parse_radarr(p: dict) -> tuple[str, list[Item], list[Rename]]:
     if ev == "Download":
         f = p.get("movieFile") or {}
         path = _join(movie.get("folderPath"), f.get("relativePath"), f.get("path"))
-        return ev, ([Item(path, title, slug(movie.get("title") or "movie"))] if path else []), []
+        return ev, ([Item(path, title, film_key(movie.get("title") or "movie", movie.get("year")))] if path else []), []
     if ev == "Rename":
         rn = [Rename(r.get("previousPath"), r.get("path")) for r in p.get("renamedMovieFiles") or []
               if r.get("previousPath") and r.get("path")]
